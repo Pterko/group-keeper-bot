@@ -39,6 +39,8 @@ async function fetchVqd(query: string, timeoutMs: number): Promise<string> {
   const response = await axios.get<string>(`${DDG_BASE_URL}/`, {
     params: { q: query },
     timeout: timeoutMs,
+    // DuckDuckGo can return an anti-bot challenge with HTTP 202.
+    validateStatus: (status) => status === 200,
     headers: {
       "User-Agent": USER_AGENT,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -67,6 +69,7 @@ export async function searchDdgImages(query: string, options: DdgImagesOptions =
       p: safe ? "1" : "-1",
     },
     timeout: timeoutMs,
+    validateStatus: (status) => status === 200,
     // Without the XHR and Sec-Fetch headers below the endpoint replies 403,
     // even with a valid vqd token — it only serves same-origin in-page requests
     headers: {
@@ -81,7 +84,11 @@ export async function searchDdgImages(query: string, options: DdgImagesOptions =
     },
   });
 
-  return (response.data?.results ?? [])
+  if (!Array.isArray(response.data?.results)) {
+    throw new DdgImagesError("DuckDuckGo returned a response without image results");
+  }
+
+  return response.data.results
     .filter((result): result is Required<NonNullable<DdgImagesResponse["results"]>[number]> => Boolean(result.image))
     .map((result) => ({
       url: result.image,
