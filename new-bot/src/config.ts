@@ -25,6 +25,7 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
       .default([]),
     BOT_ADMINS: z.array(z.string()).default([]),
 
+    BRAVE_SEARCH_API_KEY: z.string().trim().default(""),
     YT_API_KEY: z.string(),
     MONGODB_URI: z.string(),
     OLLAMA_URL: z.string().default("http://localhost:11434"),

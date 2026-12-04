@@ -1,6 +1,9 @@
 import { Composer, InputFile } from "grammy";
 import { Context } from "#root/bot/context.js";
+import { searchBingImages } from "#root/bot/helpers/bing-images.js";
+import { searchBraveImages } from "#root/bot/helpers/brave-images.js";
 import { searchDdgImages } from "#root/bot/helpers/ddg-images.js";
+import { config } from "#root/config.js";
 import { InlineKeyboard } from "grammy";
 import axios from "axios";
 
@@ -13,6 +16,8 @@ const DOWNLOAD_TIMEOUT_MS = 15_000;
 const MAX_SEND_ATTEMPTS = 3;
 // Results past this point get noticeably less relevant, so picks stay within the top
 const CANDIDATE_POOL_SIZE = 21;
+const SHOW_CACHE_TTL_MS = 12 * 60 * 60_000;
+const SHOW_CACHE_MAX_ENTRIES = 128;
 
 interface ImageReplyOptions {
   reply_to_message_id: number;
@@ -92,33 +97,102 @@ interface SavedMessage {
 
 const savedMessagesWithPhotos: Record<string, SavedMessage> = {};
 
-async function getPictureByKeysV2(key: string, safe = false) {
-  const foundImages = await searchDdgImages(key, { safe });
-  const images = foundImages.map((x) => x.url);
-  return { status: "success", images };
+interface CachedShowImages {
+  images: string[];
+  expiry: NodeJS.Timeout;
+}
+
+const showImageCache = new Map<string, CachedShowImages>();
+
+function removeCachedShowImages(query: string, entry: CachedShowImages) {
+  if (showImageCache.get(query) !== entry) return;
+  clearTimeout(entry.expiry);
+  showImageCache.delete(query);
+}
+
+function cacheShowImages(query: string, images: string[]) {
+  if (showImageCache.has(query)) return;
+
+  if (showImageCache.size >= SHOW_CACHE_MAX_ENTRIES) {
+    const oldest = showImageCache.entries().next();
+    if (!oldest.done) removeCachedShowImages(...oldest.value);
+  }
+
+  const entry: CachedShowImages = {
+    images: images.slice(0, CANDIDATE_POOL_SIZE),
+    expiry: setTimeout(() => removeCachedShowImages(query, entry), SHOW_CACHE_TTL_MS).unref(),
+  };
+  showImageCache.set(query, entry);
+}
+
+async function getPictureByKeysV2(ctx: Context, key: string, safe = false) {
+  try {
+    const foundImages = await searchDdgImages(key, { safe });
+    if (foundImages.length > 0) {
+      return { status: "success", images: foundImages.map((image) => image.url) };
+    }
+  } catch (error) {
+    ctx.logger.warn({
+      msg: "DuckDuckGo image search failed, trying Bing",
+      ...(axios.isAxiosError(error)
+        ? { status: error.response?.status, code: error.code }
+        : { err: error }),
+    });
+  }
+
+  return { status: "success", images: await searchBingImages(key, safe) };
+}
+
+async function searchShowImages(ctx: Context, query: string): Promise<string[]> {
+  if (config.BRAVE_SEARCH_API_KEY) {
+    try {
+      const images = await searchBraveImages(query, config.BRAVE_SEARCH_API_KEY, CANDIDATE_POOL_SIZE);
+      if (images.length > 0) return images;
+    } catch (error) {
+      ctx.logger.warn({
+        msg: "Brave image search failed, trying the other providers",
+        ...(axios.isAxiosError(error)
+          ? { status: error.response?.status, code: error.code }
+          : { err: error }),
+      });
+    }
+  }
+
+  return (await getPictureByKeysV2(ctx, query)).images;
 }
 
 composer.hears(/^(покажи )/i, async (ctx) => {
-  if (!ctx.message || !ctx.message.text) return;
-  const fullMessageText = ctx.message.text.toLowerCase();
-  const searchKey = fullMessageText.replace("покажи ", "");
+  if (!ctx.message?.text) return;
+  const searchKey = ctx.message.text.slice("покажи ".length).trim().toLowerCase();
+  if (!searchKey) return;
 
   await ctx.replyWithChatAction("upload_photo");
 
-  const getResult = await getPictureByKeysV2(searchKey);
+  const replyOptions = { reply_to_message_id: ctx.message.message_id };
+  const cached = showImageCache.get(searchKey);
+  let images = cached?.images ?? await searchShowImages(ctx, searchKey);
+  if (images.length === 0) return;
 
-  if (getResult.status === "success" && getResult.images.length > 0) {
-    ctx.interactedWithUser = true;
-    ctx.triggeredFeatures.push("google-images");
-    
-    const candidates = pickRandomCandidates(getResult.images, MAX_SEND_ATTEMPTS);
-    const replyOptions = { reply_to_message_id: ctx.message.message_id };
-    const sent = await sendFirstWorkingImage(ctx, candidates, () => replyOptions, true);
+  ctx.interactedWithUser = true;
+  ctx.triggeredFeatures.push("google-images");
 
-    if (!sent) {
-      ctx.logger.warn({ msg: "every image candidate failed, replying with a link", query: searchKey });
-      urlFallback(ctx, candidates[0]);
+  let candidates = pickRandomCandidates(images, MAX_SEND_ATTEMPTS);
+  let sent = await sendFirstWorkingImage(ctx, candidates, () => replyOptions, true);
+
+  if (!sent && cached) {
+    removeCachedShowImages(searchKey, cached);
+    images = showImageCache.get(searchKey)?.images ?? await searchShowImages(ctx, searchKey);
+    if (images.length > 0) {
+      candidates = pickRandomCandidates(images, MAX_SEND_ATTEMPTS);
+      sent = await sendFirstWorkingImage(ctx, candidates, () => replyOptions, true);
     }
+  }
+
+  if (sent) {
+    if (images !== cached?.images) cacheShowImages(searchKey, images);
+  } else {
+    ctx.logger.warn({ msg: "every image candidate failed, replying with a link", query: searchKey });
+    await urlFallback(ctx, candidates[0]);
   }
 });
 
@@ -130,7 +204,7 @@ composer.hears(/^(выдача )/i, async (ctx) => {
 
   await ctx.replyWithChatAction("upload_photo");
 
-  const getResult = await getPictureByKeysV2(searchKey);
+  const getResult = await getPictureByKeysV2(ctx, searchKey);
 
   if (getResult.status === "success") {
     const keyboard = new InlineKeyboard()
@@ -212,7 +286,7 @@ function generateMessageForListing({
 
 function urlFallback(ctx: Context, link: string) {
   if (!ctx.message) return;
-  ctx.replyWithMarkdown(`[Ссылка](${link})`, { reply_to_message_id: ctx.message.message_id });
+  return ctx.replyWithMarkdown(`[Ссылка](${link})`, { reply_to_message_id: ctx.message.message_id });
 }
 
 export { composer as googleImagesFeature };
