@@ -3,6 +3,7 @@ import { Context } from "#root/bot/context.js";
 import { searchBingImages } from "#root/bot/helpers/bing-images.js";
 import { searchBraveImages } from "#root/bot/helpers/brave-images.js";
 import { searchDdgImages } from "#root/bot/helpers/ddg-images.js";
+import { searchSerpKiteImages } from "#root/bot/helpers/serpkite-images.js";
 import { config } from "#root/config.js";
 import { InlineKeyboard } from "grammy";
 import axios from "axios";
@@ -144,13 +145,19 @@ async function getPictureByKeysV2(ctx: Context, key: string, safe = false) {
 }
 
 async function searchShowImages(ctx: Context, query: string): Promise<string[]> {
-  if (config.BRAVE_SEARCH_API_KEY) {
+  const providers = [
+    { name: "Brave", token: config.BRAVE_SEARCH_API_KEY, search: searchBraveImages },
+    { name: "SerpKite", token: config.SERPKITE_API_KEY, search: searchSerpKiteImages },
+  ].filter(({ token }) => token);
+  if (providers.length === 2 && Math.random() < 0.5) providers.reverse();
+
+  for (const { name, token, search } of providers) {
     try {
-      const images = await searchBraveImages(query, config.BRAVE_SEARCH_API_KEY, CANDIDATE_POOL_SIZE);
+      const images = await search(query, token, CANDIDATE_POOL_SIZE);
       if (images.length > 0) return images;
     } catch (error) {
       ctx.logger.warn({
-        msg: "Brave image search failed, trying the other providers",
+        msg: `${name} image search failed, trying the other providers`,
         ...(axios.isAxiosError(error)
           ? { status: error.response?.status, code: error.code }
           : { err: error }),
