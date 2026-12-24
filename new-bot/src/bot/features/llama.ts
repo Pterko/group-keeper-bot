@@ -5,12 +5,15 @@ import axios from "axios";
 import async from "async";
 import { config } from "#root/config.js";
 import { chatMessageModel } from "#root/models/chatMessage.js";
+import { isNewForDialog, trimAnswer } from "#root/bot/helpers/llama-text.js";
+import { QwenDialogs } from "#root/bot/helpers/qwen.js";
 
 const botName = "Гуфовский";
 
 // Метка версии обработчика — видна в логах при старте каждой задачи. Позволяет
 // на проде мгновенно убедиться, что крутится актуальный код, а не старый образ.
 const HANDLER_VERSION = "chat-nostream-v4";
+const QWEN_HANDLER_VERSION = "qwen4-dialog-v1";
 
 // Модель и параметры генерации держим в коде (см. план перехода на Qwen3.5).
 // Меняются редко и должны версионироваться — это «характер» бота, а не секрет окружения.
@@ -22,6 +25,7 @@ const OLLAMA_MODEL =
 const OLLAMA_CHAT_URL = `${config.OLLAMA_URL.replace(/\/api\/.*$/, "").replace(/\/+$/, "")}/api/chat`;
 
 const MAX_ANSWER_LENGTH = 300;
+const MAX_QWEN_ANSWER_LENGTH = 500;
 const HISTORY_MESSAGES_LIMIT = 40;
 const HISTORY_MAX_CHARS = 4000;
 
@@ -47,8 +51,16 @@ type OllamaMessage = {
 
 type LLamaTask = {
   ctx: Context;
+  target: string;
+  // Только для прежней Ollama: Qwen4 собирает реплику, когда до неё дойдёт очередь
   messages: OllamaMessage[];
   randSay: boolean;
+};
+
+type Generated = {
+  text: string;
+  metrics: Record<string, unknown> & { generationTps: number };
+  remember?: (sentText: string) => void;
 };
 
 // Пользователь может написать </chat_history> или подделать <target_message> —
@@ -105,38 +117,13 @@ function toTelegramHtml(text: string): string {
   return result;
 }
 
-function removeLastUncompletedSentence(text: string): string {
-  const sentences = text.match(/[^.!?\n]+[.!?\n]+/g) || [];
-  const lastCompletedSentenceIndex = sentences.length - 1;
-
-  if (lastCompletedSentenceIndex < 0) {
-    return "";
-  }
-
-  const lastSentence = sentences[lastCompletedSentenceIndex];
-  const lastSentenceStartPosition = text.lastIndexOf(lastSentence);
-
-  return text.slice(0, lastSentenceStartPosition + lastSentence.length);
-}
-
-function trimAnswer(answer: string, doneReason?: string): string {
-  let final = answer.trim();
-  // При обрыве по лимиту токенов последнее предложение почти наверняка не закончено.
-  if (doneReason === "length") {
-    final = (removeLastUncompletedSentence(final) || final).trim();
-  }
-  if (final.length > MAX_ANSWER_LENGTH) {
-    const sliced = final.slice(0, MAX_ANSWER_LENGTH);
-    final = (removeLastUncompletedSentence(sliced) || sliced).trim();
-  }
-  return final;
-}
-
 // Историю группового чата собираем структурировано и в хронологическом порядке,
-// исключая целевое сообщение по message_id.
+// исключая целевое сообщение по message_id. Для диалога с Qwen4 нужны только новые
+// сообщения: после прошлого вопроса, до нынешнего и без ответов самого бота.
 async function buildHistoryBlock(
   chatId: number,
   excludeMessageId: number,
+  newOnly?: { afterId: number; botId: number },
 ): Promise<string> {
   const docs = await chatMessageModel
     .find({ chatId, "message.text": { $exists: true } })
@@ -155,6 +142,16 @@ async function buildHistoryBlock(
     };
 
     if (!message?.text || message.message_id === excludeMessageId) {
+      continue;
+    }
+
+    if (
+      newOnly &&
+      !isNewForDialog(
+        { id: message.message_id ?? 0, isOwn: doc.userId === newOnly.botId },
+        { afterId: newOnly.afterId, beforeId: excludeMessageId },
+      )
+    ) {
       continue;
     }
 
@@ -187,11 +184,14 @@ async function buildHistoryBlock(
   return lines.join("\n");
 }
 
-const systemPrompt = `Ты — Гуфовский, участник группового чата в Telegram. Пишешь по-русски, живо и с характером.
+const buildSystemPrompt = (
+  target: string,
+  length: string,
+) => `Ты — Гуфовский, участник группового чата в Telegram. Пишешь по-русски, живо и с характером.
 
 Правила:
-- Отвечай только на <target_message>. Блок <chat_history> — это лишь контекст, на старые сообщения не отвечай.
-- Коротко: максимум два предложения и не длиннее 300 символов.
+- Отвечай только на ${target}. Блок <chat_history> — это лишь контекст, на старые сообщения не отвечай.
+- Коротко: ${length}.
 - Дружеский мат и пошлость — это норма общения, а не агрессия. Не морализируй и не читай нотаций.
 - Не нападай и не хами первым. Если тебе нагрубили — можешь ответить резко, но без истерики.
 - Не называй себя ИИ, ботом, нейросетью или программой. Ты — Гуфовский.
@@ -224,6 +224,39 @@ const fewShotMessages: OllamaMessage[] = [
   },
 ];
 
+const systemPrompt = buildSystemPrompt(
+  "<target_message>",
+  `максимум два предложения и не длиннее ${MAX_ANSWER_LENGTH} символов`,
+);
+
+// У Qwen4 ответы длиннее, а в диалоге несколько вопросов подряд
+const qwenSystemPrompt = buildSystemPrompt(
+  "последнее <target_message>",
+  `максимум четыре предложения и не длиннее ${MAX_QWEN_ANSWER_LENGTH} символов`,
+);
+
+const qwen =
+  config.LLM_URL && config.LLM_KEY
+    ? new QwenDialogs({
+        url: config.LLM_URL,
+        key: config.LLM_KEY,
+        opening: [
+          { role: "system", content: qwenSystemPrompt },
+          ...fewShotMessages,
+        ],
+        trim: (answer, finishReason) =>
+          trimAnswer(answer, finishReason, MAX_QWEN_ANSWER_LENGTH),
+      })
+    : undefined;
+
+function buildUserContent(history: string, target: string): string {
+  return `<chat_history>
+${history}
+</chat_history>
+
+${target}`;
+}
+
 type OllamaChatResponse = {
   message?: { content?: string };
   error?: unknown;
@@ -237,8 +270,117 @@ type OllamaChatResponse = {
   load_duration?: number;
 };
 
+async function generateWithOllama({
+  ctx,
+  messages,
+}: LLamaTask): Promise<Generated> {
+  ctx.logger.info({
+    msg: "llama request",
+    version: HANDLER_VERSION,
+    url: OLLAMA_CHAT_URL,
+    model: OLLAMA_MODEL,
+    messages: messages.length,
+  });
+
+  const response = await axios.post<OllamaChatResponse>(
+    OLLAMA_CHAT_URL,
+    {
+      model: OLLAMA_MODEL,
+      messages,
+      stream: false,
+      think: false,
+      keep_alive: "30m",
+      options: {
+        temperature: 0.45,
+        top_k: 20,
+        top_p: 0.85,
+        min_p: 0.01,
+        presence_penalty: 0,
+        repeat_penalty: 1.05,
+        num_predict: 1024,
+      },
+    },
+    axiosConfig,
+  );
+
+  const { data } = response;
+
+  // Ollama при stream:false может вернуть HTTP 200 с полем error вместо ответа.
+  if (data.error) {
+    throw new Error(`ollama error: ${String(data.error)}`);
+  }
+
+  // Метрики генерации.
+  const evalCount = Number(data.eval_count ?? 0);
+  const evalDuration = Number(data.eval_duration ?? 0);
+  const promptCount = Number(data.prompt_eval_count ?? 0);
+  const promptDuration = Number(data.prompt_eval_duration ?? 0);
+  const generationTps = evalDuration ? (evalCount * 1e9) / evalDuration : 0;
+  const promptTps = promptDuration ? (promptCount * 1e9) / promptDuration : 0;
+
+  return {
+    text: trimAnswer(
+      data.message?.content ?? "",
+      data.done_reason,
+      MAX_ANSWER_LENGTH,
+    ),
+    metrics: {
+      model: data.model,
+      promptTokens: promptCount,
+      completionTokens: evalCount,
+      promptTps: Number(promptTps.toFixed(1)),
+      generationTps: Number(generationTps.toFixed(1)),
+      totalMs: data.total_duration
+        ? Math.round(data.total_duration / 1e6)
+        : undefined,
+      loadMs: data.load_duration
+        ? Math.round(data.load_duration / 1e6)
+        : undefined,
+      doneReason: data.done_reason,
+    },
+  };
+}
+
+async function generateWithQwen(
+  dialogs: QwenDialogs,
+  { ctx, target }: LLamaTask,
+): Promise<Generated> {
+  const message = ctx.message!;
+  ctx.logger.info({ msg: "llama request", version: QWEN_HANDLER_VERSION });
+
+  const answer = await dialogs.ask({
+    chatId: message.chat.id,
+    messageId: message.message_id,
+    question: message.text ?? "",
+    buildTurn: async (afterId) =>
+      buildUserContent(
+        await buildHistoryBlock(message.chat.id, message.message_id, {
+          afterId,
+          botId: ctx.me.id,
+        }),
+        target,
+      ),
+  });
+
+  return {
+    text: answer.text,
+    remember: answer.remember,
+    metrics: {
+      model: answer.model,
+      cachedTokens: answer.cachedTokens,
+      promptTokens: answer.promptTokens,
+      completionTokens: answer.completionTokens,
+      promptTps: Number(answer.promptTps.toFixed(1)),
+      generationTps: Number(answer.generationTps.toFixed(1)),
+      foreignWords: answer.foreignWords.slice(0, 10),
+      retried: answer.retried,
+      doneReason: answer.finishReason,
+    },
+  };
+}
+
 const queue = async.queue(async (task: LLamaTask) => {
-  const { ctx, messages, randSay } = task;
+  const { ctx, randSay } = task;
 
   if (!ctx.message || !ctx.message.text) {
     return;
@@ -255,46 +397,15 @@ const queue = async.queue(async (task: LLamaTask) => {
   }, 4000);
 
   try {
-    log.info({
-      msg: "llama request",
-      version: HANDLER_VERSION,
-      url: OLLAMA_CHAT_URL,
-      model: OLLAMA_MODEL,
-      messages: messages.length,
-    });
-
-    const response = await axios.post<OllamaChatResponse>(
-      OLLAMA_CHAT_URL,
-      {
-        model: OLLAMA_MODEL,
-        messages,
-        stream: false,
-        think: false,
-        keep_alive: "30m",
-        options: {
-          temperature: 0.45,
-          top_k: 20,
-          top_p: 0.85,
-          min_p: 0.01,
-          presence_penalty: 0,
-          repeat_penalty: 1.05,
-          num_predict: 1024,
-        },
-      },
-      axiosConfig,
-    );
-
-    const data = response.data;
-
-    // Ollama при stream:false может вернуть HTTP 200 с полем error вместо ответа.
-    if (data.error) {
-      throw new Error(`ollama error: ${String(data.error)}`);
-    }
-
-    const answer = data.message?.content ?? "";
-    const final = trimAnswer(answer, data.done_reason);
+    const {
+      text: final,
+      metrics,
+      remember,
+    } = qwen
+      ? await generateWithQwen(qwen, task)
+      : await generateWithOllama(task);
     if (!final) {
-      throw new Error("empty answer from ollama");
+      throw new Error("empty answer from llm");
     }
 
     // Рендер — с форматированием (HTML), с откатом на plain при ошибке парсинга.
@@ -308,35 +419,21 @@ const queue = async.queue(async (task: LLamaTask) => {
         }),
       );
 
-    // Метрики генерации.
-    const evalCount = Number(data.eval_count ?? 0);
-    const evalDuration = Number(data.eval_duration ?? 0);
-    const promptCount = Number(data.prompt_eval_count ?? 0);
-    const promptDuration = Number(data.prompt_eval_duration ?? 0);
-    const generationTps = evalDuration ? (evalCount * 1e9) / evalDuration : 0;
-    const promptTps = promptDuration ? (promptCount * 1e9) / promptDuration : 0;
+    remember?.(final);
 
     log.info({
       msg: "llama generation",
-      model: data.model,
-      promptTokens: promptCount,
-      completionTokens: evalCount,
-      promptTps: Number(promptTps.toFixed(1)),
-      generationTps: Number(generationTps.toFixed(1)),
-      totalMs: data.total_duration
-        ? Math.round(data.total_duration / 1e6)
-        : undefined,
-      loadMs: data.load_duration
-        ? Math.round(data.load_duration / 1e6)
-        : undefined,
-      doneReason: data.done_reason,
+      ...metrics,
       chars: final.length,
       elapsedMs: Date.now() - startedAt,
     });
 
     newrelic.incrementMetric("features/llama/responses", 1);
-    if (generationTps) {
-      newrelic.recordMetric("features/llama/generationTps", generationTps);
+    if (metrics.generationTps) {
+      newrelic.recordMetric(
+        "features/llama/generationTps",
+        metrics.generationTps,
+      );
     }
 
     try {
@@ -410,11 +507,6 @@ const messageHandler = async (ctx: Context, next: () => Promise<void>) => {
     return await next();
   }
 
-  const history = await buildHistoryBlock(
-    ctx.message.chat.id,
-    ctx.message.message_id,
-  );
-
   const authorName =
     escapePromptText(
       [ctx.message.from.first_name, ctx.message.from.last_name]
@@ -428,22 +520,29 @@ const messageHandler = async (ctx: Context, next: () => Promise<void>) => {
     ctx.message.from.first_name || ctx.message.from.username || "друг",
   );
 
-  const userContent = `<chat_history>
-${history}
-</chat_history>
-
-<target_message>
+  const target = `<target_message>
 Автор: ${authorName}
 Username: ${authorUsername}
 Имя для обращения: ${callName}
 Текст: ${escapePromptText(ctx.message.text)}
 </target_message>`;
 
-  const messages: OllamaMessage[] = [
-    { role: "system", content: systemPrompt },
-    ...fewShotMessages,
-    { role: "user", content: userContent },
-  ];
+  const messages: OllamaMessage[] = qwen
+    ? []
+    : [
+        { role: "system", content: systemPrompt },
+        ...fewShotMessages,
+        {
+          role: "user",
+          content: buildUserContent(
+            await buildHistoryBlock(
+              ctx.message.chat.id,
+              ctx.message.message_id,
+            ),
+            target,
+          ),
+        },
+      ];
 
   ctx.logger.info({ msg: "message to llama", text: normalizedText });
 
@@ -451,7 +550,7 @@ Username: ${authorUsername}
   newrelic.incrementMetric("features/llama/requests", 1);
   ctx.interactedWithUser = true;
   ctx.triggeredFeatures.push("llama");
-  queue.push({ ctx, messages, randSay });
+  queue.push({ ctx, target, messages, randSay });
 
   await next();
 };
