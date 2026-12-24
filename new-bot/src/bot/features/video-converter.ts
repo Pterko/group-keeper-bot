@@ -1,6 +1,7 @@
 import { Composer, InputFile } from "grammy";
 import { Context } from "#root/bot/context.js";
 import { logHandle } from "#root/bot/helpers/logging.js";
+import { quietly } from "#root/bot/helpers/stray-errors.js";
 import fs from "node:fs";
 import path from "node:path";
 import download from "download";
@@ -132,18 +133,21 @@ const handleWebm = async (ctx: Context, next: () => Promise<void>) => {
       console.log("file has been converted successfully");
 
       ctx.interactedWithUser = true;
-      ctx
-        .replyWithVideo(
-          new InputFile(fs.createReadStream(`${filePath}.mp4`)),
-          {
-            caption: `Render time: ${Date.now() - startTime}ms. Download time: ${endDownload - startDownload}ms`,
-            reply_to_message_id: ctx.message?.message_id,
-          }
-        )
-        .finally(() => {
-          fs.unlink(filePath, () => {});
-          fs.unlink(`${filePath}.mp4`, () => {});
-        });
+      quietly(
+        ctx,
+        ctx
+          .replyWithVideo(
+            new InputFile(fs.createReadStream(`${filePath}.mp4`)),
+            {
+              caption: `Render time: ${Date.now() - startTime}ms. Download time: ${endDownload - startDownload}ms`,
+              reply_to_message_id: ctx.message?.message_id,
+            }
+          )
+          .finally(() => {
+            fs.unlink(filePath, () => {});
+            fs.unlink(`${filePath}.mp4`, () => {});
+          }),
+      );
     })
     .on("error", (err) => {
       console.log(`an error happened: ${err.message}`);

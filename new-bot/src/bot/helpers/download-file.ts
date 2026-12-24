@@ -2,6 +2,7 @@ import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import axios from "axios";
 import { v4 as uuidv4 } from "uuid";
 
@@ -23,33 +24,26 @@ interface DownloadOptions {
 }
 
 async function downloadFile(url: string, options: DownloadOptions = {}): Promise<string> {
-  return new Promise(async (resolve, reject) => {
-    const { timeout = 120_000, fileExtension = 'mp4' } = options;
-  
-    const fileName = `${Date.now()}-${uuidv4()}.${fileExtension}`;
-    const filePath = path.join(tmpDir, fileName);
-  
-    try {
-      const response = await axios.get(url, {
-        responseType: 'stream',
-        timeout: timeout,
-      });
-  
-      const writer = fs.createWriteStream(filePath);
-  
-      response.data.pipe(writer);
-      writer.on('finish', () => resolve(filePath));
-      writer.on('error', reject);
-      setTimeout(() => {
-        writer.close();
-        reject(new Error(`Download timed out after ${timeout}ms`));
-      }, timeout);
-    } catch (error) {
-      console.error("Error downloading file:", error);
-      throw error;
-    }
-  })
+  const { timeout = 120_000, fileExtension = 'mp4' } = options;
 
+  const fileName = `${Date.now()}-${uuidv4()}.${fileExtension}`;
+  const filePath = path.join(tmpDir, fileName);
+  // Предел на всё скачивание вместе с ожиданием ответа
+  const signal = AbortSignal.timeout(timeout);
+
+  try {
+    const response = await axios.get(url, {
+      responseType: 'stream',
+      timeout: timeout,
+      signal,
+    });
+    await pipeline(response.data, fs.createWriteStream(filePath), { signal });
+    return filePath;
+  } catch (error) {
+    console.error("Error downloading file:", error instanceof Error ? error.message : error);
+    await fsPromises.rm(filePath, { force: true });
+    throw error;
+  }
 }
 
 export default downloadFile;
