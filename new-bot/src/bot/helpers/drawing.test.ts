@@ -2,12 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCanvas, loadImage } from "canvas";
 import axios, { AxiosError, type AxiosResponse } from "axios";
-import {
-  DrawingError,
-  PICTURE_LIMITS,
-  drawPicture,
-  preparePhoto,
-} from "./drawing.js";
+import { DrawingError, drawPicture, preparePhoto } from "./drawing.js";
+import { PICTURE_LIMITS } from "./picture-quota.js";
 import { PictureLimits } from "./picture-limits.js";
 
 const account = { accountId: "acc", token: "cf-secret" };

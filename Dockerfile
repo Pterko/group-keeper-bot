@@ -18,6 +18,7 @@ RUN npm prune --omit=dev --ignore-scripts --no-audit --no-fund && \
 FROM dependencies AS build
 COPY new-bot/tsconfig.json ./
 COPY new-bot/src ./src
+COPY new-bot/dashboard ./dashboard
 RUN npm run build && npm test
 
 FROM node:20-bookworm AS yt-dlp
@@ -46,6 +47,7 @@ COPY --link --from=runtime-dependencies /usr/src/app/new-bot/node_modules ./node
 COPY --link --from=yt-dlp /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --link new-bot/package.json ./
 COPY --link new-bot/locales ./locales
+COPY --link new-bot/dashboard ./dashboard
 COPY --link haarcascade_frontalcatface_extended.xml ../haarcascade_frontalcatface_extended.xml
 COPY --link --from=build /usr/src/app/new-bot/build ./build
 
@@ -59,5 +61,9 @@ RUN node -e "const { createCanvas, loadImage } = require('canvas'); loadImage(cr
     test -s ../haarcascade_frontalcatface_extended.xml
 
 EXPOSE 3000
+
+# Commit shown on the dashboard. Last, so that it does not spoil the cache.
+ARG APP_VERSION=local
+ENV APP_VERSION=$APP_VERSION
 
 CMD ["node", "-r", "dotenv/config", "-r", "newrelic", "build/src/main.js"]

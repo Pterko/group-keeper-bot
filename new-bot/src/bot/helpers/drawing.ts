@@ -1,10 +1,8 @@
 import axios from "axios";
 import { createCanvas, loadImage } from "canvas";
+import type { PICTURE_LIMITS } from "./picture-quota.js";
 
 const MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
-
-// Бесплатно выходит около 95 картинок в сутки на весь аккаунт Cloudflare
-export const PICTURE_LIMITS = { person: 10, chat: 30, bot: 80 };
 
 export type DrawingProblem =
   | keyof typeof PICTURE_LIMITS

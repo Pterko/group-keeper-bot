@@ -16,14 +16,7 @@ const telegramPhoto = jpeg(400, 300);
 // Пропорции другие, чтобы было видно, какую из картинок правили
 const drawnPicture = jpeg(300, 400).toString("base64");
 
-// Настоящий обработчик бота, вместо Telegram, базы и модели подставные ответы.
-// Настройки читаются при импорте, поэтому у каждого режима свой файл с тестами.
-export async function createTestBot(
-  t: { mock: typeof mock },
-  environment: Record<string, string>,
-  answer: (body: any) => unknown,
-  readLink: (url: string) => unknown = () => ({ ok: false }),
-) {
+export function setTestEnvironment(environment: Record<string, string> = {}) {
   Object.assign(process.env, {
     NODE_ENV: "development",
     BOT_TOKEN: "1:test",
@@ -45,9 +38,31 @@ export async function createTestBot(
     LINK_WORKER_KEY: "",
     ...environment,
   });
+}
+
+// Настоящий обработчик бота, вместо Telegram, базы и модели подставные ответы.
+// Настройки читаются при импорте, поэтому у каждого режима свой файл с тестами.
+export async function createTestBot(
+  t: { mock: typeof mock },
+  environment: Record<string, string>,
+  answer: (body: any) => unknown,
+  readLink: (url: string) => unknown = () => ({ ok: false }),
+) {
+  setTestEnvironment(environment);
   const { llamaFeature } = await import("./llama.js");
   const { chatMessageModel } = await import("#root/models/chatMessage.js");
   const { pictureCountModel } = await import("#root/models/pictureCount.js");
+  const { llmRequestModel, llmTextModel } = await import(
+    "#root/models/llmRecords.js"
+  );
+  const records: any[] = [];
+  const texts: any[] = [];
+  t.mock.method(llmRequestModel, "create", (async (document: any) => {
+    records.push(document);
+  }) as any);
+  t.mock.method(llmTextModel, "create", (async (document: any) => {
+    texts.push(document);
+  }) as any);
   const counts = new Map<string, number>();
   t.mock.method(pictureCountModel, "findById", (async (key: string) => ({
     count: counts.get(key) ?? 0,
@@ -101,7 +116,7 @@ export async function createTestBot(
       body: structuredClone(body),
       key: extra.headers.Authorization,
     });
-    return { data: answer(body) };
+    return { data: await answer(body) };
   }) as any);
 
   t.mock.method(axios, "get", (async (url: string) => {
@@ -181,5 +196,17 @@ export async function createTestBot(
       setTimeout(resolve, 10);
     });
   };
-  return { say, settled, requests, opened, drawn, edited, sent, logs, stored };
+  return {
+    say,
+    settled,
+    requests,
+    opened,
+    drawn,
+    edited,
+    sent,
+    logs,
+    stored,
+    records,
+    texts,
+  };
 }

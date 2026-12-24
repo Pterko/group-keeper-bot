@@ -25,6 +25,7 @@ import {
   LinkError,
   describeLinkProblem,
   readPage,
+  type LinkProblem,
   type Page,
 } from "#root/bot/helpers/link-reader.js";
 import {
@@ -32,6 +33,7 @@ import {
   DRAWING_PROBLEM_TEXTS,
   DrawingError,
   drawPicture,
+  type DrawingProblem,
 } from "#root/bot/helpers/drawing.js";
 import { PictureLimits } from "#root/bot/helpers/picture-limits.js";
 import {
@@ -50,6 +52,13 @@ import {
   type QwenLinkResult,
   type QwenPhoto,
 } from "#root/bot/helpers/qwen.js";
+import {
+  EmptyAnswerError,
+  failReasonOf,
+  saveRecord,
+  type BotLoad,
+  type LlmRecord,
+} from "#root/bot/helpers/llm-records.js";
 
 const botName = "Гуфовский";
 
@@ -96,6 +105,9 @@ type LLamaTask = {
   // Только для прежней Ollama: Qwen4 собирает реплику, когда до неё дойдёт очередь
   messages: OllamaMessage[];
   randSay: boolean;
+  // Бот вставил слово сам, его никто не звал
+  isOwn: boolean;
+  askedAt: number;
   // Фото в самом сообщении или в том, на которое отвечают
   photo?: ChatPhoto;
 };
@@ -103,9 +115,34 @@ type LLamaTask = {
 type Generated = {
   text: string;
   metrics: Record<string, unknown> & { generationTps: number };
+  // То же для учёта запросов
+  record: Omit<
+    LlmRecord,
+    | "chatId"
+    | "chatTitle"
+    | "isPrivate"
+    | "own"
+    | "askedAt"
+    | "startedAt"
+    | "finishedAt"
+    | "modelMs"
+  >;
+  tools: string[];
   picture?: Buffer;
-  remember?: (sentText: string) => void;
+  // Возвращает true, если старая половина диалога забыта
+  remember?: (sentText: string) => boolean;
 };
+
+// Время модели в текущем запросе. Вопросы идут по одному, поэтому счётчик общий
+let modelMs = 0;
+const addModelTime = (ms: number) => {
+  modelMs += ms;
+};
+// Что ещё в работе, по порядку очереди
+const unanswered: { askedAt: number; isOwn: boolean }[] = [];
+
+const toMs = (tokens: number, perSecond: number) =>
+  perSecond > 0 ? Math.round((tokens / perSecond) * 1000) : undefined;
 
 // Пользователь может написать </chat_history> или подделать <target_message> —
 // экранируем весь пользовательский текст перед вставкой в промпт.
@@ -274,6 +311,7 @@ const qwen =
           trimAnswer(answer, finishReason, MAX_QWEN_ANSWER_LENGTH),
         drawingTool: canDraw ? drawingTool : undefined,
         linkTool: canReadLinks ? linkTool : undefined,
+        onModelTime: addModelTime,
       })
     : undefined;
 
@@ -321,26 +359,29 @@ async function generateWithOllama({
     messages: messages.length,
   });
 
-  const response = await axios.post<OllamaChatResponse>(
-    OLLAMA_CHAT_URL,
-    {
-      model: OLLAMA_MODEL,
-      messages,
-      stream: false,
-      think: false,
-      keep_alive: "30m",
-      options: {
-        temperature: 0.45,
-        top_k: 20,
-        top_p: 0.85,
-        min_p: 0.01,
-        presence_penalty: 0,
-        repeat_penalty: 1.05,
-        num_predict: 1024,
+  const startedAt = Date.now();
+  const response = await axios
+    .post<OllamaChatResponse>(
+      OLLAMA_CHAT_URL,
+      {
+        model: OLLAMA_MODEL,
+        messages,
+        stream: false,
+        think: false,
+        keep_alive: "30m",
+        options: {
+          temperature: 0.45,
+          top_k: 20,
+          top_p: 0.85,
+          min_p: 0.01,
+          presence_penalty: 0,
+          repeat_penalty: 1.05,
+          num_predict: 1024,
+        },
       },
-    },
-    axiosConfig,
-  );
+      axiosConfig,
+    )
+    .finally(() => addModelTime(Date.now() - startedAt));
 
   const { data } = response;
 
@@ -377,6 +418,15 @@ async function generateWithOllama({
         : undefined,
       doneReason: data.done_reason,
     },
+    record: {
+      kind: "text",
+      model: data.model,
+      promptTokens: promptCount,
+      completionTokens: evalCount,
+      readMs: Math.round(promptDuration / 1e6),
+      writeMs: Math.round(evalDuration / 1e6),
+    },
+    tools: [],
   };
 }
 
@@ -423,7 +473,12 @@ async function draw(
   ctx: Context,
   drawing: QwenDrawing,
   lastPicture?: string,
-): Promise<{ text: string; result: string; picture?: Buffer }> {
+): Promise<{
+  text: string;
+  result: string;
+  picture?: Buffer;
+  problem?: DrawingProblem;
+}> {
   const userId = ctx.message!.from.id;
   const chatId = ctx.message!.chat.id;
   try {
@@ -462,6 +517,7 @@ async function draw(
     return {
       text: DRAWING_PROBLEM_TEXTS[problem],
       result: DRAWING_PROBLEM_RESULTS[problem],
+      problem,
     };
   }
 }
@@ -493,11 +549,14 @@ async function generateWithQwen(
     replied && replied.from?.id !== ctx.me.id ? linksOf(replied) : [];
   const questionLinks = [...new Set([...linksOf(message), ...repliedLinks])];
   let linkOutcome: string | undefined;
+  let linkProblem: LinkProblem | undefined;
+  const tools: string[] = [];
   const readLink = async (
     wanted: string,
     known: string[],
   ): Promise<QwenLinkResult> => {
     const startedAt = Date.now();
+    tools.push(`ссылка: ${wanted}`);
     try {
       const link = pickLink(wanted, known, questionLinks);
       if (!link) {
@@ -516,6 +575,7 @@ async function generateWithQwen(
     } catch (error) {
       const problem = error instanceof LinkError ? error.problem : "failed";
       linkOutcome = problem;
+      linkProblem = problem;
       // Саму ссылку в лог не пишем
       ctx.logger.warn({
         msg: "llama link failed",
@@ -593,6 +653,16 @@ async function generateWithQwen(
   const drawn = answer.drawing
     ? await draw(ctx, answer.drawing, answer.lastPicture)
     : undefined;
+  let kind: LlmRecord["kind"] = answer.photos > 0 ? "photo" : "text";
+  if (linkOutcome) {
+    kind = "link";
+  }
+  if (answer.drawing) {
+    kind = answer.drawing.editPhoto ? "edit" : "draw";
+    tools.push(
+      `${answer.drawing.editPhoto ? "правка фото" : "рисунок"}: ${answer.drawing.description}`,
+    );
+  }
 
   return {
     text: drawn ? drawn.text : answer.text,
@@ -622,6 +692,20 @@ async function generateWithQwen(
       retried: answer.retried,
       doneReason: answer.finishReason,
     },
+    record: {
+      kind,
+      model: answer.model,
+      cachedTokens: answer.cachedTokens,
+      promptTokens: answer.promptTokens,
+      completionTokens: answer.completionTokens,
+      readMs: toMs(answer.promptTokens, answer.promptTps),
+      writeMs: toMs(answer.completionTokens, answer.generationTps),
+      drawProblem: drawn?.problem,
+      linkProblem,
+      retried: answer.retried,
+      newDialog: answer.isNewDialog,
+    },
+    tools,
   };
 }
 
@@ -629,12 +713,42 @@ const queue = async.queue(async (task: LLamaTask) => {
   const { ctx, randSay } = task;
 
   if (!ctx.message) {
+    unanswered.shift();
     return;
   }
 
   const replyToId = ctx.message.message_id;
   const log = ctx.logger;
   const startedAt = Date.now();
+  modelMs = 0;
+
+  const { chat, from } = ctx.message;
+  const userName =
+    [from.first_name, from.last_name].filter(Boolean).join(" ") || "Аноним";
+  const record = (
+    details: Pick<LlmRecord, "kind"> & Partial<LlmRecord>,
+    tools: string[],
+    answer?: string,
+  ) =>
+    void saveRecord(
+      {
+        chatId: chat.id,
+        chatTitle: chat.type === "private" ? userName : chat.title,
+        isPrivate: chat.type === "private",
+        ...(task.isOwn ? {} : { userId: from.id, userName }),
+        own: task.isOwn,
+        askedAt: task.askedAt,
+        startedAt,
+        finishedAt: Date.now(),
+        modelMs,
+        ...details,
+      },
+      {
+        question: ctx.message?.text ?? ctx.message?.caption ?? "",
+        tools,
+        answer,
+      },
+    );
 
   // typing действует ~5 сек — повторяем, пока модель генерирует ответ (без стрима
   // это один длинный POST, поэтому индикатор надо продлевать).
@@ -642,17 +756,21 @@ const queue = async.queue(async (task: LLamaTask) => {
     void ctx.replyWithChatAction("typing").catch(() => undefined);
   }, 4000);
 
+  let generated: Generated | undefined;
   try {
+    generated = qwen
+      ? await generateWithQwen(qwen, task)
+      : await generateWithOllama(task);
     const {
       text: final,
       metrics,
+      record: details,
+      tools,
       picture,
       remember,
-    } = qwen
-      ? await generateWithQwen(qwen, task)
-      : await generateWithOllama(task);
+    } = generated;
     if (!final && !picture) {
-      throw new Error("empty answer from llm");
+      throw new EmptyAnswerError();
     }
 
     // Рендер — с форматированием (HTML), с откатом на plain при ошибке парсинга.
@@ -675,7 +793,8 @@ const queue = async.queue(async (task: LLamaTask) => {
     };
     const sent = await send(html, "HTML").catch(() => send(final));
 
-    remember?.(final || "Готово.");
+    const trimmed = remember?.(final || "Готово.");
+    record({ ...details, picture: Boolean(picture), trimmed }, tools, final);
 
     log.info({
       msg: "llama generation",
@@ -719,6 +838,16 @@ const queue = async.queue(async (task: LLamaTask) => {
       error: error instanceof Error ? error.message : error,
       elapsedMs: Date.now() - startedAt,
     });
+    record(
+      {
+        kind: task.photo ? "photo" : "text",
+        // Картинка потрачена из лимита, даже если не дошла до чата
+        ...generated?.record,
+        picture: Boolean(generated?.picture),
+        fail: failReasonOf(error),
+      },
+      generated?.tools ?? [],
+    );
     if (!randSay) {
       await ctx
         .reply("Не удалось сгенерировать ответ. Попробуйте позже.", {
@@ -728,8 +857,38 @@ const queue = async.queue(async (task: LLamaTask) => {
     }
   } finally {
     clearInterval(typing);
+    unanswered.shift();
   }
 }, 1);
+
+export function llamaLoad(): BotLoad {
+  // Реплику, которую бот вставляет сам, никто не ждёт
+  const questions = unanswered.filter(({ isOwn }) => !isOwn);
+  return {
+    unanswered: questions.length,
+    oldestAskedAt: questions[0]?.askedAt,
+  };
+}
+
+export async function isLlamaAlive(): Promise<boolean> {
+  try {
+    await (qwen
+      ? axios.get(new URL("/health", config.LLM_URL).href, {
+          headers: { Authorization: `Bearer ${config.LLM_KEY}` },
+          timeout: 5000,
+          maxRedirects: 0,
+        })
+      : axios.get(OLLAMA_CHAT_URL.replace(/chat$/, "version"), {
+          headers: axiosConfig.headers,
+          timeout: 5000,
+          maxRedirects: 0,
+          validateStatus: (status) => status < 500,
+        }));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const messageHandler = async (ctx: Context, next: () => Promise<void>) => {
   // Подпись к фото умеет читать только Qwen4, прежняя модель картинок не видит
@@ -762,9 +921,11 @@ const messageHandler = async (ctx: Context, next: () => Promise<void>) => {
     return await next(); // Skip further processing for forwarded messages
   }
 
-  if (!/^(гуфовский|гуфи|гуф)([\s,.!?]|$)/i.test(text) && !randSay) {
+  const isAddressed = /^(гуфовский|гуфи|гуф)([\s,.!?]|$)/i.test(text);
+  if (!isAddressed && !randSay) {
     return await next();
   }
+  const askedAt = Date.now();
 
   const authorName =
     escapePromptText(
@@ -813,7 +974,16 @@ Username: ${authorUsername}
   newrelic.incrementMetric("features/llama/requests", 1);
   ctx.interactedWithUser = true;
   ctx.triggeredFeatures.push("llama");
-  queue.push({ ctx, target, messages, randSay, photo });
+  unanswered.push({ askedAt, isOwn: !isAddressed });
+  queue.push({
+    ctx,
+    target,
+    messages,
+    randSay,
+    isOwn: !isAddressed,
+    askedAt,
+    photo,
+  });
 
   await next();
 };

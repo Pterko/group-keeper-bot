@@ -9,12 +9,15 @@ import { logger } from "#root/logger.js";
 import { createServer } from "#root/server/index.js";
 import { connectToDatabase } from "#root/db.js";
 import { run } from "@grammyjs/runner";
+import { startHeartbeat } from "#root/bot/helpers/llm-records.js";
+import { isLlamaAlive, llamaLoad } from "#root/bot/features/llama.js";
 
 
 try {
   await connectToDatabase();
   const bot = createBot(config.BOT_TOKEN);
   const server = await createServer(bot);
+  startHeartbeat(isLlamaAlive, llamaLoad);
 
   // Graceful shutdown
   onShutdown(async () => {

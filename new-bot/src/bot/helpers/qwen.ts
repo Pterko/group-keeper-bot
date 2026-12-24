@@ -70,6 +70,8 @@ export type QwenOptions = {
   linkTool?: QwenTool;
   // Короткое рассуждение перед ответом: точнее выбирает инструмент, но может быть медленнее
   think?: boolean;
+  // Сколько миллисекунд занял один запрос к модели, даже неудачный
+  onModelTime?: (ms: number) => void;
 };
 
 export type QwenRequest = {
@@ -105,17 +107,19 @@ export type QwenAnswer = {
   model?: string;
   foreignWords: string[];
   retried: boolean;
+  isNewDialog: boolean; // модель начала разговор с чатом с чистого листа
   cachedTokens: number;
   promptTokens: number;
   promptTps: number;
   completionTokens: number;
   generationTps: number;
   // Вызвать, когда ответ отправлен в чат: дописывает его в диалог.
-  // drawn: что вышло с рисованием, если модель просила нарисовать
+  // drawn: что вышло с рисованием, если модель просила нарисовать.
+  // Возвращает true, если старая половина диалога забыта
   remember: (
     sentText: string,
     drawn?: { result: string; picture?: string },
-  ) => void;
+  ) => boolean;
 };
 
 // Вопрос, ответ и всё, что между ними: режется только целиком
@@ -409,6 +413,7 @@ export class QwenDialogs {
       model: data.model,
       foreignWords,
       retried,
+      isNewDialog: !dialog,
       cachedTokens: data.timings?.cache_n ?? 0,
       promptTokens: data.timings?.prompt_n ?? 0,
       promptTps: data.timings?.prompt_per_second ?? 0,
@@ -539,41 +544,45 @@ export class QwenDialogs {
     const { drawingTool, linkTool } = this.options;
     const tools = [drawingTool, linkTool].filter(Boolean);
     const think = Boolean(this.options.think) && !textOnly;
-    const { data } = await axios.post<QwenResponse>(
-      new URL("/v1/chat/completions", this.options.url).href,
-      {
-        messages: [...this.options.opening, ...turns],
-        stream: false,
-        cache_prompt: true,
-        max_tokens:
-          (drawingTool && !textOnly ? MAX_DRAWING_TOKENS : MAX_ANSWER_TOKENS) +
-          (think ? MAX_THINKING_TOKENS : 0),
-        temperature: 0.45,
-        top_k: 20,
-        top_p: 0.85,
-        min_p: 0.01,
-        repeat_penalty: 1.05,
-        chat_template_kwargs: think
-          ? { enable_thinking: true, reasoning_effort: "low" }
-          : { enable_thinking: false },
-        // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
-        // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
-        ...(tools.length > 0
-          ? {
-              tools,
-              tool_choice: textOnly ? "none" : "auto",
-              parallel_tool_calls: false,
-            }
-          : {}),
-        ...(textOnly ? { grammar: grammar ?? NO_TOOL_CALL_GRAMMAR } : {}),
-      },
-      {
-        headers: { Authorization: `Bearer ${this.options.key}` },
-        timeout: 180_000,
-        maxRedirects: 0, // ключ не должен уйти на другой адрес
-        maxContentLength: 1024 * 1024,
-      },
-    );
+    const startedAt = Date.now();
+    const { data } = await axios
+      .post<QwenResponse>(
+        new URL("/v1/chat/completions", this.options.url).href,
+        {
+          messages: [...this.options.opening, ...turns],
+          stream: false,
+          cache_prompt: true,
+          max_tokens:
+            (drawingTool && !textOnly
+              ? MAX_DRAWING_TOKENS
+              : MAX_ANSWER_TOKENS) + (think ? MAX_THINKING_TOKENS : 0),
+          temperature: 0.45,
+          top_k: 20,
+          top_p: 0.85,
+          min_p: 0.01,
+          repeat_penalty: 1.05,
+          chat_template_kwargs: think
+            ? { enable_thinking: true, reasoning_effort: "low" }
+            : { enable_thinking: false },
+          // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
+          // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
+          ...(tools.length > 0
+            ? {
+                tools,
+                tool_choice: textOnly ? "none" : "auto",
+                parallel_tool_calls: false,
+              }
+            : {}),
+          ...(textOnly ? { grammar: grammar ?? NO_TOOL_CALL_GRAMMAR } : {}),
+        },
+        {
+          headers: { Authorization: `Bearer ${this.options.key}` },
+          timeout: 180_000,
+          maxRedirects: 0, // ключ не должен уйти на другой адрес
+          maxContentLength: 1024 * 1024,
+        },
+      )
+      .finally(() => this.options.onModelTime?.(Date.now() - startedAt));
     const [choice] = data.choices ?? [];
     const content = choice?.message?.content ?? "";
     return {
@@ -597,7 +606,7 @@ export class QwenDialogs {
     tokens: number,
     anyLanguage: boolean,
     lastPicture?: string,
-  ): void {
+  ): boolean {
     // Два вопроса подряд могут встать в очередь не по порядку, назад не возвращаемся
     const lastMessageId = Math.max(
       messageId,
@@ -624,5 +633,6 @@ export class QwenDialogs {
       const [oldest] = this.dialogs.keys();
       this.dialogs.delete(oldest);
     }
+    return kept.length < exchanges.length;
   }
 }

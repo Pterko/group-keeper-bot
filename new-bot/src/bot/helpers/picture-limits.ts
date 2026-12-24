@@ -1,4 +1,5 @@
-import { DrawingError, PICTURE_LIMITS } from "./drawing.js";
+import { DrawingError } from "./drawing.js";
+import { PICTURE_LIMITS } from "./picture-quota.js";
 
 export type PictureCounter = {
   get: (key: string) => Promise<number>;

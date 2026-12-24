@@ -52,7 +52,9 @@ jobs:
           pull: true
           outputs: type=registry,compression=gzip,compression-level=9
           tags: ghcr.io/pterko/group-keeper-bot:${{ github.ref_name }}
-          build-args: APT_REFRESH_MONTH=${{ steps.apt-cache.outputs.month }}
+          build-args: |
+            APT_REFRESH_MONTH=${{ steps.apt-cache.outputs.month }}
+            APP_VERSION=${{ github.sha }}
           no-cache-filters: yt-dlp
           cache-from: |
             type=gha,scope=group-keeper-bot
