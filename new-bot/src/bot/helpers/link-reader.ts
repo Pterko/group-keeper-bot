@@ -50,7 +50,7 @@ export class LinkError extends Error {
 }
 
 const MIN_PAGE_LENGTH = 40;
-// Воркер режет и сам, здесь страховка: у модели 16 384 токена на всё
+// Воркер режет и сам, здесь страховка: окно модели не бесконечное
 const MAX_LENGTHS = { title: 300, description: 1000, text: 8000 };
 
 function problemOf(error: unknown, status: unknown): LinkProblem {
