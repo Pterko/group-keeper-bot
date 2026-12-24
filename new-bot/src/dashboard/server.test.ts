@@ -39,7 +39,10 @@ function fakeDatabase(asked: any[], fail = false) {
 
 test("nothing is served without the password", async () => {
   const asked: any[] = [];
-  const server = await createDashboard({ dev: fakeDatabase(asked) }, PASSWORD);
+  const server = await createDashboard(
+    { dev: async () => fakeDatabase(asked) },
+    PASSWORD,
+  );
   const get = (url: string, header?: string) =>
     server.inject({ url, headers: header ? { authorization: header } : {} });
   for (const url of ["/", "/app.js", "/api/data", "/missing", "/health?x"]) {
@@ -69,7 +72,10 @@ test("nothing is served without the password", async () => {
 test("one broken database does not hide the other, texts are never read", async () => {
   const asked: any[] = [];
   const server = await createDashboard(
-    { prod: fakeDatabase([], true), dev: fakeDatabase(asked) },
+    {
+      prod: async () => fakeDatabase([], true),
+      dev: async () => fakeDatabase(asked),
+    },
     PASSWORD,
   );
   const response = await server.inject({
@@ -105,4 +111,23 @@ test("one broken database does not hide the other, texts are never read", async 
     known,
   );
   assert.ok((await sinceOf("after_dev=9e99")).getTime() <= Date.now());
+});
+
+test("a database that cannot be opened is reported, not fatal", async () => {
+  const server = await createDashboard(
+    {
+      prod: async () => {
+        throw new Error("down");
+      },
+      dev: async () => fakeDatabase([]),
+    },
+    PASSWORD,
+  );
+  const response = await server.inject({
+    url: "/api/data",
+    headers: { authorization: authorization(PASSWORD) },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json().bots.prod, { failed: true });
+  assert.equal(response.json().bots.dev.failed, undefined);
 });

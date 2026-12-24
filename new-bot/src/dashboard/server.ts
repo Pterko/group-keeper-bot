@@ -9,6 +9,7 @@ import {
   FREE_PICTURES,
   PICTURE_LIMITS,
 } from "#root/bot/helpers/picture-quota.js";
+import type { OpenDatabase } from "./database.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Выбранные 30 дней и столько же до них для сравнения
@@ -74,7 +75,7 @@ async function readBot(database: mongo.Db, since: number) {
 const digest = (text: string) => createHash("sha256").update(text).digest();
 
 export async function createDashboard(
-  bots: Record<string, mongo.Db>,
+  bots: Record<string, OpenDatabase>,
   password: string,
   pageFolder = path.resolve("dashboard"),
 ) {
@@ -132,14 +133,14 @@ export async function createDashboard(
     async (request, reply) => {
       const now = Date.now();
       const entries = await Promise.all(
-        Object.entries(bots).map(async ([name, database]) => {
+        Object.entries(bots).map(async ([name, open]) => {
           const after = Number(request.query[`after_${name}`]) || 0;
           const since = Math.max(
             Math.min(after, now),
             now - KEPT_DAYS * DAY_MS,
           );
           try {
-            return [name, await readBot(database, since)];
+            return [name, await readBot(await open(), since)];
           } catch (error) {
             console.error(
               `database of ${name} failed:`,
