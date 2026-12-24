@@ -99,6 +99,47 @@ test("drawPicture explains failures without the key", async (t) => {
   }
 });
 
+test("a flagged new picture is drawn once more, asking for a decent one", async (t) => {
+  const flagged = (message: string) =>
+    new AxiosError("bad", "ERR", undefined, undefined, {
+      status: 400,
+      data: { errors: [{ code: 3030, message }] },
+    } as AxiosResponse);
+  const output = "Your output has been flagged. Please choose another prompt";
+  const image = { data: { result: { image: "anBlZw==" } } };
+  for (const { answers, source, calls, isDrawn } of [
+    { answers: [flagged(output), image], calls: 2, isDrawn: true },
+    { answers: [flagged(output), flagged(output)], calls: 2, isDrawn: false },
+    { answers: [flagged("Input flagged")], calls: 1, isDrawn: false },
+    {
+      answers: [flagged(output)],
+      source: photo(400, 300),
+      calls: 1,
+      isDrawn: false,
+    },
+  ]) {
+    const post = t.mock.method(axios, "post", async () => {
+      const answer = answers.shift();
+      if (answer instanceof Error) {
+        throw answer;
+      }
+      return answer;
+    });
+    const drawing = drawPicture(account, "лиса", "portrait", source);
+    // eslint-disable-next-line no-await-in-loop
+    await (isDrawn
+      ? drawing
+      : assert.rejects(drawing, { problem: "refused" }));
+    assert.equal(post.mock.callCount(), calls);
+    if (calls === 2) {
+      const form = post.mock.calls[1].arguments[1] as unknown as FormData;
+      assert.match(String(form.get("prompt")), /^лиса\nEveryone is fully dressed/);
+      assert.equal(form.get("width"), "832");
+    }
+    post.mock.restore();
+  }
+});
+
 test("PictureLimits counts people, chats and the whole bot for one UTC day", async () => {
   const counts = new Map<string, number>();
   let now = Date.UTC(2026, 11, 24, 23, 59);

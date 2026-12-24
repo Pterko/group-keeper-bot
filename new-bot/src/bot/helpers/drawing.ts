@@ -77,8 +77,35 @@ export async function preparePhoto(dataUrl: string) {
   };
 }
 
+type Account = { accountId: string; token: string };
+
+// Фильтр Cloudflare смотрит и на готовую картинку и порой бракует безобидную. Рисуем ещё
+// раз, прямо попросив приличную. Просьбу, которую он не принял сразу, не повторяем
+const DECENT =
+  "Everyone is fully dressed in ordinary clothes. Wholesome, family-friendly picture, nothing suggestive.";
+
 export async function drawPicture(
-  { accountId, token }: { accountId: string; token: string },
+  account: Account,
+  description: string,
+  format: string,
+  sourcePhoto?: string,
+): Promise<Buffer> {
+  try {
+    return await drawOnce(account, description, format, sourcePhoto);
+  } catch (error) {
+    const isOutputFlagged =
+      error instanceof DrawingError &&
+      error.problem === "refused" &&
+      /output has been flagged/i.test(error.message);
+    if (!isOutputFlagged || sourcePhoto) {
+      throw error;
+    }
+    return drawOnce(account, `${description}\n${DECENT}`, format);
+  }
+}
+
+async function drawOnce(
+  { accountId, token }: Account,
   description: string,
   format: string,
   sourcePhoto?: string,

@@ -363,7 +363,7 @@ test("a drawing request is returned and stays in the dialog as a tool call", asy
 
 test("an unknown picture format becomes a square", async (t) => {
   for (const [format, expected] of [
-    ['," format":1', "square"],
+    [',"format":1', "square"],
     ["", "square"],
     [',"format":null', "square"],
     [',"format":"круглая"', "square"],
