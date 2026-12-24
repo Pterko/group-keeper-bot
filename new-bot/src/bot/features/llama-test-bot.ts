@@ -1,3 +1,4 @@
+import { createCanvas } from "canvas";
 import axios from "axios";
 import { Bot } from "grammy";
 import type { mock } from "node:test";
@@ -8,6 +9,12 @@ export function photoSizes(id: string) {
     { file_id: id, file_unique_id: id, width: 800, height: 600, file_size: 1 },
   ];
 }
+
+const jpeg = (width: number, height: number) =>
+  createCanvas(width, height).toBuffer("image/jpeg");
+const telegramPhoto = jpeg(400, 300);
+// Пропорции другие, чтобы было видно, какую из картинок правили
+const drawnPicture = jpeg(300, 400).toString("base64");
 
 // Настоящий обработчик бота, вместо Telegram, базы и модели подставные ответы.
 // Настройки читаются при импорте, поэтому у каждого режима свой файл с тестами.
@@ -65,6 +72,7 @@ export async function createTestBot(
   })) as any);
 
   const drawn: string[] = [];
+  const edited: string[] = [];
   const requests: { url: string; body: any; key: string }[] = [];
   t.mock.method(axios, "post", (async (url: string, body: any, extra: any) => {
     if (url.includes("cloudflare")) {
@@ -73,7 +81,12 @@ export async function createTestBot(
         throw new Error("Cloudflare is down");
       }
       drawn.push(prompt);
-      return { data: { result: { image: "anBlZw==" } } };
+      edited.push(
+        body.has("input_image_0")
+          ? `${body.get("width")}x${body.get("height")}`
+          : "",
+      );
+      return { data: { result: { image: drawnPicture } } };
     }
     requests.push({
       url,
@@ -87,7 +100,10 @@ export async function createTestBot(
     if (url.endsWith("lost")) {
       throw Object.assign(new Error("Request failed"), { config: { url } });
     }
-    return { data: Buffer.from(url.split("/").pop() ?? "") };
+    const name = url.split("/").pop() ?? "";
+    return {
+      data: name === "real" ? telegramPhoto : Buffer.from(name),
+    };
   }) as any);
 
   const logs: string[] = [];
@@ -157,5 +173,5 @@ export async function createTestBot(
       setTimeout(resolve, 10);
     });
   };
-  return { say, settled, requests, drawn, sent, logs, stored };
+  return { say, settled, requests, drawn, edited, sent, logs, stored };
 }

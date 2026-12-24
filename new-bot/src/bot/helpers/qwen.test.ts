@@ -338,9 +338,12 @@ test("a drawing request is returned and stays in the dialog as a tool call", asy
   assert.deepEqual(answer.drawing, {
     description: "рыжая лиса",
     caption: "Лови",
+    editPhoto: false,
   });
-  answer.remember("Лови", "нарисовано");
-  await dialogs.ask(request(2, "спасибо"));
+  answer.remember("Лови", { result: "нарисовано", picture: "data:fox" });
+  const next = await dialogs.ask(request(2, "спасибо"));
+  assert.equal(next.lastPicture, "data:fox");
+  assert.doesNotMatch(JSON.stringify(bodies[1]), /data:fox/);
   assert.deepEqual(bodies[1].tools, bodies[0].tools);
   const [call, result, caption] = bodies[1].messages.slice(2);
   assert.equal(call.tool_calls?.[0].function.name, "draw_picture");
@@ -370,7 +373,7 @@ test("a broken or unwanted drawing request becomes a plain answer", async (t) =>
     assert.equal(answer.drawing, undefined);
     assert.equal(answer.text, "Просто ответ.");
     assert.equal(bodies.length, 2);
-    assert.match(bodies[1].grammar ?? "", /\[\^<\]/);
+    assert.match(bodies[1].grammar ?? "", /\[\^<]/);
     post.mock.restore();
   }
 });

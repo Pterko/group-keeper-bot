@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import { Composer, InputFile } from "grammy";
 import newrelic from "newrelic";
 import { Context } from "#root/bot/context.js";
@@ -40,7 +41,7 @@ const botName = "Гуфовский";
 // Метка версии обработчика — видна в логах при старте каждой задачи. Позволяет
 // на проде мгновенно убедиться, что крутится актуальный код, а не старый образ.
 const HANDLER_VERSION = "chat-nostream-v4";
-const QWEN_HANDLER_VERSION = "qwen4-photos-drawing-v2";
+const QWEN_HANDLER_VERSION = "qwen4-photo-edit-v3";
 
 // Модель и параметры генерации держим в коде (см. план перехода на Qwen3.5).
 // Меняются редко и должны версионироваться — это «характер» бота, а не секрет окружения.
@@ -389,15 +390,20 @@ function describePhotos(
 async function draw(
   ctx: Context,
   drawing: QwenDrawing,
+  lastPicture?: string,
 ): Promise<{ text: string; result: string; picture?: Buffer }> {
   const userId = ctx.message!.from.id;
   const chatId = ctx.message!.chat.id;
   try {
+    if (drawing.editPhoto && !lastPicture) {
+      throw new DrawingError("noPhoto", "nothing to edit");
+    }
     await pictureLimits.check(userId, chatId);
     void ctx.replyWithChatAction("upload_photo").catch(() => undefined);
     const picture = await drawPicture(
       { accountId: config.CF_ACCOUNT_ID, token: config.CF_AI_TOKEN },
       drawing.description,
+      drawing.editPhoto ? lastPicture : undefined,
     );
     // Картинка уже есть: из-за сбоя счётчика её не выбрасываем
     await pictureLimits.spend(userId, chatId).catch((error) =>
@@ -409,7 +415,9 @@ async function draw(
     newrelic.incrementMetric("features/llama/pictures", 1);
     return {
       text: trimAnswer(drawing.caption, undefined, MAX_QWEN_ANSWER_LENGTH),
-      result: "Картинка нарисована и отправлена в чат.",
+      result: drawing.editPhoto
+        ? "Фото изменено и отправлено в чат."
+        : "Картинка нарисована и отправлена в чат.",
       picture,
     };
   } catch (error) {
@@ -439,6 +447,10 @@ async function generateWithQwen(
     question: message.text ?? message.caption ?? "",
     mayDraw: !randSay,
     buildTurn: async (afterId, latestPhotoId, withoutPhotos) => {
+      if (message.photo && message.media_group_id) {
+        // Остальные части альбома приходят отдельно и могут ещё не попасть в базу
+        await setTimeout(1000);
+      }
       const docs = await loadChatMessages(message.chat.id, true);
       const history = buildHistoryBlock(docs, message.message_id, {
         afterId,
@@ -462,19 +474,41 @@ async function generateWithQwen(
         isLatest,
         unseen.length - photos.length,
       );
+      // Не скачалось нужное фото или в чате есть более новое, о котором не спросили прямо
+      const hasNewerPhoto = stored.some(
+        ({ photo: sizes, message_id: id, from }) =>
+          sizes &&
+          from?.id !== ctx.me.id &&
+          id > afterId &&
+          id < message.message_id,
+      );
       return {
         text: buildUserContent(history, note ? `${target}\n${note}` : target),
         photos,
+        unsurePhoto:
+          photos.length < unseen.length ||
+          (wanted.length === 0 && hasNewerPhoto),
       };
     },
   });
 
-  const drawn = answer.drawing ? await draw(ctx, answer.drawing) : undefined;
+  const drawn = answer.drawing
+    ? await draw(ctx, answer.drawing, answer.lastPicture)
+    : undefined;
 
   return {
     text: drawn ? drawn.text : answer.text,
     picture: drawn?.picture,
-    remember: (sentText) => answer.remember(sentText, drawn?.result),
+    remember: (sentText) =>
+      answer.remember(
+        sentText,
+        drawn && {
+          result: drawn.result,
+          picture:
+            drawn.picture &&
+            `data:image/jpeg;base64,${drawn.picture.toString("base64")}`,
+        },
+      ),
     metrics: {
       model: answer.model,
       cachedTokens: answer.cachedTokens,
@@ -484,6 +518,7 @@ async function generateWithQwen(
       generationTps: Number(answer.generationTps.toFixed(1)),
       photos: answer.photos,
       drawing: answer.drawing ? Boolean(drawn?.picture) : undefined,
+      editPhoto: answer.drawing?.editPhoto,
       foreignWords: answer.foreignWords.slice(0, 10),
       retried: answer.retried,
       doneReason: answer.finishReason,

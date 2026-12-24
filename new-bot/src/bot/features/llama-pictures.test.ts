@@ -144,6 +144,39 @@ test("the bot sees photos and draws", async (t) => {
   await bot.settled(21);
   assert.match(JSON.stringify(bot.requests[20].body), /временный сбой/);
 
+  // Правка: сначала присланное фото, потом собственный рисунок
+  const edit = (description: string) => {
+    drawCall.choices[0].message.tool_calls[0].function.arguments =
+      JSON.stringify({ edit_photo: true, description, caption: "Готово" });
+  };
+  edit("колпак");
+  await bot.say("Боря", undefined, {
+    photo: photoSizes("real"),
+    caption: "гуф нарисуй ему колпак",
+  });
+  await bot.settled(22);
+  edit("борода");
+  await bot.say("Боря", "гуф нарисуй ему ещё бороду");
+  await bot.settled(23);
+  assert.deepEqual(bot.edited.slice(-2), ["1184x880", "880x1184"]);
+  assert.match(bot.drawn.at(-1) ?? "", /^борода\nKeep/);
+  assert.ok(bot.sent[22].photo);
+
+  // Новое фото не скачалось или о нём не спросили прямо: прежнее не трогаем
+  const pictures = bot.drawn.length;
+  await bot.say("Боря", undefined, {
+    photo: photoSizes("lost"),
+    caption: "гуф нарисуй ему усы",
+  });
+  await bot.settled(24);
+  await bot.say("Аня", undefined, { photo: photoSizes("real") });
+  await bot.say("Аня", "лол");
+  await bot.say("Боря", "гуф нарисуй ему усы");
+  await bot.settled(25);
+  assert.equal(bot.drawn.length, pictures);
+  assert.match(bot.sent[23].text, /какое фото править/);
+  assert.match(bot.sent[24].text, /какое фото править/);
+
   // Начало запроса всегда одно и то же, иначе кеш модели бесполезен
   for (const { body } of bot.requests) {
     assert.deepEqual(body.tools, bot.requests[0].body.tools);

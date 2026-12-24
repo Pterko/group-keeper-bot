@@ -28,7 +28,11 @@ export type QwenTool = {
 export type QwenPhoto = { id: string; dataUrl: string };
 
 // Просьба модели нарисовать картинку
-export type QwenDrawing = { description: string; caption: string };
+export type QwenDrawing = {
+  description: string;
+  caption: string;
+  editPhoto: boolean; // изменить последнее фото, а не рисовать с нуля
+};
 
 type QwenResponse = {
   model?: string;
@@ -72,12 +76,18 @@ export type QwenRequest = {
     afterId: number,
     latestPhotoId?: string,
     withoutPhotos?: boolean, // модель не приняла фото, отвечаем без них
-  ) => Promise<{ text: string; photos: QwenPhoto[] }>;
+  ) => Promise<{
+    text: string;
+    photos: QwenPhoto[];
+    // Речь может идти о фото, которого у нас нет: прежнее вместо него не правим
+    unsurePhoto?: boolean;
+  }>;
 };
 
 export type QwenAnswer = {
   text: string;
   drawing?: QwenDrawing;
+  lastPicture?: string; // фото, которое просят изменить, data URL
   photos: number;
   finishReason?: string;
   model?: string;
@@ -89,8 +99,11 @@ export type QwenAnswer = {
   completionTokens: number;
   generationTps: number;
   // Вызвать, когда ответ отправлен в чат: дописывает его в диалог.
-  // drawingResult: что вышло с рисованием, если модель просила нарисовать
-  remember: (sentText: string, drawingResult?: string) => void;
+  // drawn: что вышло с рисованием, если модель просила нарисовать
+  remember: (
+    sentText: string,
+    drawn?: { result: string; picture?: string },
+  ) => void;
 };
 
 // Вопрос, ответ и всё, что между ними: режется только целиком
@@ -98,6 +111,7 @@ type Exchange = { messages: QwenMessage[]; photoIds: string[] };
 
 type Dialog = {
   exchanges: Exchange[];
+  lastPicture?: string; // последнее фото или рисунок бота: его и правим
   lastMessageId: number;
   usedAt: number;
   anyLanguage: boolean; // последний вопрос допускал другой язык
@@ -185,7 +199,11 @@ function parseDrawing(
     return undefined;
   }
   try {
-    const { description, caption } = JSON.parse(call.function.arguments);
+    const {
+      description,
+      caption,
+      edit_photo: editPhoto,
+    } = JSON.parse(call.function.arguments);
     if (typeof description !== "string" || !description.trim()) {
       return undefined;
     }
@@ -195,6 +213,7 @@ function parseDrawing(
         .trim()
         .slice(0, MAX_DESCRIPTION_LENGTH),
       caption: typeof caption === "string" ? caption.trim() : "",
+      editPhoto: editPhoto === true || editPhoto === "true",
     };
   } catch {
     return undefined;
@@ -268,7 +287,11 @@ export class QwenDialogs {
     withoutPhotos = false,
   ): Promise<QwenAnswer> {
     const exchanges = dialog?.exchanges ?? [];
-    const { text: turn, photos } = await request.buildTurn(
+    const {
+      text: turn,
+      photos,
+      unsurePhoto,
+    } = await request.buildTurn(
       dialog?.lastMessageId ?? 0,
       exchanges.flatMap(({ photoIds }) => photoIds).pop(),
       withoutPhotos,
@@ -322,9 +345,13 @@ export class QwenDialogs {
     }
 
     const { data, text, drawing } = response;
+    const lastPicture = unsurePhoto
+      ? undefined
+      : photos.at(-1)?.dataUrl ?? dialog?.lastPicture;
     return {
       text,
       drawing,
+      lastPicture,
       photos: photos.length,
       finishReason: data.choices?.[0]?.finish_reason,
       model: data.model,
@@ -335,7 +362,7 @@ export class QwenDialogs {
       promptTps: data.timings?.prompt_per_second ?? 0,
       completionTokens: data.timings?.predicted_n ?? 0,
       generationTps: data.timings?.predicted_per_second ?? 0,
-      remember: (sentText, drawingResult) =>
+      remember: (sentText, drawn) =>
         this.remember(
           request,
           [
@@ -347,16 +374,22 @@ export class QwenDialogs {
                   ? this.drawingMessages(
                       request.messageId,
                       drawing,
-                      drawingResult ?? "Готово.",
+                      drawn?.result ?? "Готово.",
                     )
                   : []),
                 { role: "assistant", content: sentText },
               ],
-              photoIds: photos.map(({ id }) => id),
+              // Свой рисунок модель не видела, поэтому ответ на любое фото после него
+              // приложит это фото заново
+              photoIds: [
+                ...photos.map(({ id }) => id),
+                ...(drawn?.picture ? [`drawn${request.messageId}`] : []),
+              ],
             },
           ],
           data.usage?.total_tokens ?? 0,
           anyLanguage,
+          drawn?.picture ?? lastPicture,
         ),
     };
   }
@@ -379,7 +412,11 @@ export class QwenDialogs {
             type: "function",
             function: {
               name: this.options.drawingTool?.function.name ?? "",
-              arguments: JSON.stringify(drawing),
+              arguments: JSON.stringify({
+                edit_photo: drawing.editPhoto,
+                description: drawing.description,
+                caption: drawing.caption,
+              }),
             },
           },
         ],
@@ -451,6 +488,7 @@ export class QwenDialogs {
     exchanges: Exchange[],
     tokens: number,
     anyLanguage: boolean,
+    lastPicture?: string,
   ): void {
     // Два вопроса подряд могут встать в очередь не по порядку, назад не возвращаемся
     const lastMessageId = Math.max(
@@ -469,6 +507,7 @@ export class QwenDialogs {
     this.dialogs.delete(chatId); // самый свежий чат всегда в конце списка
     this.dialogs.set(chatId, {
       exchanges: kept,
+      lastPicture,
       lastMessageId,
       usedAt: this.now(),
       anyLanguage,

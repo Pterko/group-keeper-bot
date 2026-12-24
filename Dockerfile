@@ -50,7 +50,7 @@ COPY --link haarcascade_frontalcatface_extended.xml ../haarcascade_frontalcatfac
 COPY --link --from=build /usr/src/app/new-bot/build ./build
 
 # Catch missing native libraries and runtime tools during the image build.
-RUN node -e "const { createCanvas } = require('canvas'); if (createCanvas(1, 1).width !== 1) process.exit(1)" && \
+RUN node -e "const { createCanvas, loadImage } = require('canvas'); loadImage(createCanvas(2, 2).toBuffer('image/jpeg')).then((image) => process.exit(image.width === 2 ? 0 : 1), () => process.exit(1))" && \
     node --input-type=module -e "const { i18n } = await import('#root/bot/i18n.js'); if (!i18n.locales.includes('ru')) process.exit(1)" && \
     ffmpeg -hide_banner -version >/dev/null && \
     ffprobe -hide_banner -version >/dev/null && \
