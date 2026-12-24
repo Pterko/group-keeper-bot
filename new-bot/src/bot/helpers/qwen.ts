@@ -34,6 +34,13 @@ export type QwenDrawing = {
   editPhoto: boolean; // изменить последнее фото, а не рисовать с нуля
 };
 
+// Чем кончилось чтение ссылки: реплика с текстом страницы либо причина, почему его нет
+export type QwenLinkResult = {
+  pageTurn?: string;
+  opened?: string; // что открыли на самом деле: модель могла ошибиться в адресе
+  result: string; // что останется в диалоге вместо страницы
+};
+
 type QwenResponse = {
   model?: string;
   choices?: {
@@ -59,6 +66,8 @@ export type QwenOptions = {
   trim: (answer: string, finishReason?: string) => string;
   // Инструмент рисования. Без него модель только разговаривает
   drawingTool?: QwenTool;
+  // Инструмент чтения ссылок. Без него модель их не открывает
+  linkTool?: QwenTool;
   // Короткое рассуждение перед ответом: точнее выбирает инструмент, но может быть медленнее
   think?: boolean;
 };
@@ -68,8 +77,10 @@ export type QwenRequest = {
   messageId: number;
   // Текст, на который отвечаем, как его написал человек
   question: string;
-  // Можно ли рисовать в ответ на это сообщение
-  mayDraw: boolean;
+  // Можно ли рисовать и открывать ссылки в ответ на это сообщение
+  mayUseTools: boolean;
+  // Открывает ссылку, о которой попросила модель. known: ссылки, которые люди прислали в чат
+  readLink?: (url: string, known: string[]) => Promise<QwenLinkResult>;
   // Реплика для модели: сообщения чата после afterId и сам вопрос. 0 значит «диалога ещё нет».
   // latestPhotoId: последнее фото, которое модель уже видит в диалоге, второй раз не нужно
   buildTurn: (
@@ -79,6 +90,7 @@ export type QwenRequest = {
   ) => Promise<{
     text: string;
     photos: QwenPhoto[];
+    links?: string[]; // ссылки людей, которые модель видит в этой реплике
     // Речь может идти о фото, которого у нас нет: прежнее вместо него не правим
     unsurePhoto?: boolean;
   }>;
@@ -107,7 +119,11 @@ export type QwenAnswer = {
 };
 
 // Вопрос, ответ и всё, что между ними: режется только целиком
-type Exchange = { messages: QwenMessage[]; photoIds: string[] };
+type Exchange = {
+  messages: QwenMessage[];
+  photoIds: string[];
+  links: string[];
+};
 
 type Dialog = {
   exchanges: Exchange[];
@@ -186,6 +202,24 @@ function textOf({ content }: QwenMessage): string {
   return typeof content === "string"
     ? content
     : content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+}
+
+function parseLink(
+  calls: Partial<QwenToolCall>[] | undefined,
+  tool?: QwenTool,
+): string | undefined {
+  const call = calls?.find(
+    (candidate) => candidate.function?.name === tool?.function.name,
+  );
+  if (!tool || !call?.function) {
+    return undefined;
+  }
+  try {
+    const { url } = JSON.parse(call.function.arguments);
+    return typeof url === "string" && url.trim() ? url.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseDrawing(
@@ -290,6 +324,7 @@ export class QwenDialogs {
     const {
       text: turn,
       photos,
+      links = [],
       unsurePhoto,
     } = await request.buildTurn(
       dialog?.lastMessageId ?? 0,
@@ -312,9 +347,25 @@ export class QwenDialogs {
     const turns = [...exchanges.flatMap(({ messages }) => messages), question];
 
     let response = await this.generate(turns);
-    if (response.drawing ? !request.mayDraw : !response.text) {
+    const wantsTool = response.drawing ?? response.link;
+    if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
       response = await this.generate(turns, { textOnly: true });
+    }
+
+    let asked = turns;
+    let byPage = false;
+    let dialogTokens = response.data.usage?.total_tokens ?? 0;
+    let toolMessages: QwenMessage[] = [];
+    if (response.link) {
+      const read = await this.answerByLink(request, response.link, turns, [
+        ...exchanges.flatMap((exchange) => exchange.links),
+        ...links,
+      ]);
+      ({ response, asked, toolMessages } = read);
+      byPage = asked.length === 1 && asked !== turns;
+      // Сама страница в диалог не попадает, поэтому её токены не считаем
+      dialogTokens += response.data.timings?.predicted_n ?? 0;
     }
 
     // «А теперь про собаку» после «переведи на английский» тоже про другой язык,
@@ -326,15 +377,16 @@ export class QwenDialogs {
         ? []
         : findForeignWords(
             response.text,
-            turns
+            asked
               .filter(({ role }) => role === "user")
               .map((message) => textOf(message))
               .join("\n"),
-          );
+            // На страницах полно английских названий, ловим только иероглифы и подобное
+          ).filter((word) => !byPage || !/^\p{Script=Latin}+$/u.test(word));
     let retried = false;
     if (foreignWords.length > 0) {
       // Повтор не удался: лучше ответ с чужим словом, чем никакого
-      const second = await this.generate(turns, {
+      const second = await this.generate(asked, {
         textOnly: true,
         grammar: RUSSIAN_ONLY_GRAMMAR,
       }).catch(() => {});
@@ -370,10 +422,16 @@ export class QwenDialogs {
             {
               messages: [
                 question,
+                ...toolMessages,
                 ...(drawing
-                  ? this.drawingMessages(
+                  ? QwenDialogs.toolMessages(
                       request.messageId,
-                      drawing,
+                      this.options.drawingTool,
+                      {
+                        edit_photo: drawing.editPhoto,
+                        description: drawing.description,
+                        caption: drawing.caption,
+                      },
                       drawn?.result ?? "Готово.",
                     )
                   : []),
@@ -385,23 +443,68 @@ export class QwenDialogs {
                 ...photos.map(({ id }) => id),
                 ...(drawn?.picture ? [`drawn${request.messageId}`] : []),
               ],
+              links,
             },
           ],
-          data.usage?.total_tokens ?? 0,
+          dialogTokens,
           anyLanguage,
           drawn?.picture ?? lastPicture,
         ),
     };
   }
 
-  // Рисунок остаётся в диалоге настоящим вызовом инструмента: увидев вместо него
+  // Страницу модель читает отдельным запросом: без истории чата и без права звать
+  // инструменты. Спрятанной на странице команде нечего унести и нечем.
+  private async answerByLink(
+    request: QwenRequest,
+    url: string,
+    turns: QwenMessage[],
+    known: string[],
+  ) {
+    const { pageTurn, opened, result } = (await request.readLink?.(
+      url,
+      known,
+    )) ?? {
+      result: "Не открыто.",
+    };
+    const describe = (outcome: string) =>
+      QwenDialogs.toolMessages(
+        request.messageId,
+        this.options.linkTool,
+        { url: opened ?? url },
+        outcome,
+      );
+    let outcome = result;
+    if (pageTurn) {
+      const asked: QwenMessage[] = [{ role: "user", content: pageTurn }];
+      try {
+        const response = await this.generate(asked, { textOnly: true });
+        if (response.text) {
+          return { response, asked, toolMessages: describe(result) };
+        }
+        outcome = "Не вышло прочитать. Так и скажи.";
+      } catch (error) {
+        if (!isRejected(error)) {
+          throw error;
+        }
+        outcome = "Не прочитано: страница слишком большая. Так и скажи.";
+      }
+    }
+    const toolMessages = describe(outcome);
+    const asked = [...turns, ...toolMessages];
+    const response = await this.generate(asked, { textOnly: true });
+    return { response, asked, toolMessages };
+  }
+
+  // Рисунок и ссылка остаются в диалоге настоящим вызовом инструмента: увидев вместо него
   // текст «[нарисовал кота]», модель начала бы писать так же, а не рисовать
-  private drawingMessages(
+  private static toolMessages(
     messageId: number,
-    drawing: QwenDrawing,
+    tool: QwenTool | undefined,
+    parameters: object,
     result: string,
   ): QwenMessage[] {
-    const id = `draw${messageId}`;
+    const id = `call${messageId}`;
     return [
       {
         role: "assistant",
@@ -411,12 +514,8 @@ export class QwenDialogs {
             id,
             type: "function",
             function: {
-              name: this.options.drawingTool?.function.name ?? "",
-              arguments: JSON.stringify({
-                edit_photo: drawing.editPhoto,
-                description: drawing.description,
-                caption: drawing.caption,
-              }),
+              name: tool?.function.name ?? "",
+              arguments: JSON.stringify(parameters),
             },
           },
         ],
@@ -431,8 +530,14 @@ export class QwenDialogs {
       textOnly = false,
       grammar,
     }: { textOnly?: boolean; grammar?: string } = {},
-  ): Promise<{ text: string; drawing?: QwenDrawing; data: QwenResponse }> {
-    const { drawingTool } = this.options;
+  ): Promise<{
+    text: string;
+    drawing?: QwenDrawing;
+    link?: string;
+    data: QwenResponse;
+  }> {
+    const { drawingTool, linkTool } = this.options;
+    const tools = [drawingTool, linkTool].filter(Boolean);
     const think = Boolean(this.options.think) && !textOnly;
     const { data } = await axios.post<QwenResponse>(
       new URL("/v1/chat/completions", this.options.url).href,
@@ -453,9 +558,9 @@ export class QwenDialogs {
           : { enable_thinking: false },
         // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
         // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
-        ...(drawingTool
+        ...(tools.length > 0
           ? {
-              tools: [drawingTool],
+              tools,
               tool_choice: textOnly ? "none" : "auto",
               parallel_tool_calls: false,
             }
@@ -479,6 +584,9 @@ export class QwenDialogs {
       drawing: textOnly
         ? undefined
         : parseDrawing(choice?.message?.tool_calls, drawingTool),
+      link: textOnly
+        ? undefined
+        : parseLink(choice?.message?.tool_calls, linkTool),
       data,
     };
   }

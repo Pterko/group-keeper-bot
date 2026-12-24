@@ -37,6 +37,9 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
     // Рисование через Cloudflare Workers AI. Без обоих значений бот не рисует
     CF_ACCOUNT_ID: z.string().trim().default(""),
     CF_AI_TOKEN: z.string().trim().default(""),
+    // Воркер, который читает страницы по ссылкам. Без обоих значений бот ссылки не открывает
+    LINK_WORKER_URL: z.string().trim().default(""),
+    LINK_WORKER_KEY: z.string().trim().default(""),
     FURRY_PATH: z.string().default("/app/furry/"),
     YTDLP_PATH: z.string().default("/usr/local/bin/yt-dlp"),
     FFMPEG_PATH: z.string().default("/usr/bin/ffmpeg"),
@@ -50,7 +53,7 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
     // loadvidapi — internal async video resolver, tried first for supported services.
     // Empty token disables the integration entirely (legacy chains keep working)
     LOADVIDAPI_URL: z.string().default("https://loadvidapi.fox.wf"),
-    LOADVIDAPI_TOKEN: z.string().default("")
+    LOADVIDAPI_TOKEN: z.string().default(""),
   });
 
   if (config.BOT_MODE === "webhook") {

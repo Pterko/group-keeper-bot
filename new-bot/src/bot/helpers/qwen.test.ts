@@ -69,7 +69,7 @@ function request(messageId: number, question: string, chatId = 1) {
     chatId,
     messageId,
     question,
-    mayDraw: true,
+    mayUseTools: true,
     buildTurn: async (afterId: number) => {
       after.push(afterId);
       return {
@@ -357,19 +357,19 @@ test("a drawing request is returned and stays in the dialog as a tool call", asy
 test("a broken or unwanted drawing request becomes a plain answer", async (t) => {
   const good = '{"description":"лиса","caption":"а"}';
   const cases = [
-    { call: toolCall("{broken"), mayDraw: true },
-    { call: toolCall('{"caption":"без описания"}'), mayDraw: true },
-    { call: toolCall(good, "other_tool"), mayDraw: true },
-    { call: toolCall(good), mayDraw: false },
-    { call: reply('<tool_call>{"name":"draw_picture"'), mayDraw: true },
+    { call: toolCall("{broken"), mayUseTools: true },
+    { call: toolCall('{"caption":"без описания"}'), mayUseTools: true },
+    { call: toolCall(good, "other_tool"), mayUseTools: true },
+    { call: toolCall(good), mayUseTools: false },
+    { call: reply('<tool_call>{"name":"draw_picture"'), mayUseTools: true },
   ];
-  for (const { call, mayDraw } of cases) {
+  for (const { call, mayUseTools } of cases) {
     const { bodies, post } = mockServer(t, (body) =>
       body.tool_choice === "none" ? reply("Просто ответ.") : call,
     );
     const dialogs = new QwenDialogs({ ...options, drawingTool });
     // eslint-disable-next-line no-await-in-loop
-    const answer = await dialogs.ask({ ...request(1, "ну"), mayDraw });
+    const answer = await dialogs.ask({ ...request(1, "ну"), mayUseTools });
     assert.equal(answer.drawing, undefined);
     assert.equal(answer.text, "Просто ответ.");
     assert.equal(bodies.length, 2);
@@ -440,4 +440,82 @@ test("a rejected photo is dropped and the question is still answered", async (t)
   assert.equal(bodies[1].messages[1].content, "без фото");
   await dialogs.ask(rejectedPhoto(2)); // с диалогом, без диалога, без фото
   assert.equal(bodies.length, 5);
+});
+
+const linkTool: QwenTool = {
+  type: "function",
+  function: { name: "read_url", description: "", parameters: {} },
+};
+const url = "https://site.example/a";
+const linkCall = () =>
+  toolCall(JSON.stringify({ url: `${url}?oops` }), "read_url");
+const linkRequest = (id: number, known: string[][] = []) => ({
+  ...request(id, "что там?"),
+  readLink: async (_url: string, links: string[]) => {
+    known.push(links);
+    return { pageTurn: "текст страницы", opened: url, result: "прочитано" };
+  },
+});
+
+test("a page is answered apart from the dialog and its tool calls are ignored", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) => {
+    if (call === 1) {
+      return linkCall();
+    }
+    // Страница уговорила модель позвать инструмент
+    return call === 2
+      ? {
+          data: {
+            choices: [
+              {
+                message: {
+                  content: "Обзор machine learning.",
+                  tool_calls: linkCall().data.choices[0].message.tool_calls,
+                },
+              },
+            ],
+            usage: { total_tokens: MAX_DIALOG_TOKENS * 2 },
+          },
+        }
+      : reply("Ага.");
+  });
+  const known: string[][] = [];
+  const dialogs = new QwenDialogs({ ...options, linkTool });
+  const answer = await dialogs.ask({
+    ...linkRequest(1, known),
+    buildTurn: async () => ({ text: "секрет", photos: [], links: [url] }),
+  });
+  assert.equal(answer.text, "Обзор machine learning.");
+  assert.equal(answer.retried, false);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1].messages.slice(1), [
+    { role: "user", content: "текст страницы" },
+  ]);
+  answer.remember(answer.text);
+
+  // Большая страница не вытесняет диалог, а ссылка из него остаётся известной
+  await dialogs.ask(linkRequest(2, known));
+  const dialog = JSON.stringify(bodies[2].messages);
+  assert.match(dialog, /секрет/);
+  assert.match(dialog, /site\.example\/a\\"/);
+  assert.doesNotMatch(dialog, /oops|текст страницы/);
+  assert.deepEqual(known, [[url]]);
+});
+
+test("an unreadable page is admitted instead of an error", async (t) => {
+  for (const outcome of [failure(400), reply("")]) {
+    const { bodies, post } = mockServer(t, (_body, call) => {
+      if (call === 1) {
+        return linkCall();
+      }
+      return call === 2 ? outcome : reply("Не прочиталось.");
+    });
+    const dialogs = new QwenDialogs({ ...options, linkTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask(linkRequest(1));
+    assert.equal(answer.text, "Не прочиталось.");
+    assert.equal(bodies.length, 3);
+    assert.equal(bodies[2].messages.at(-1)?.role, "tool");
+    post.mock.restore();
+  }
 });

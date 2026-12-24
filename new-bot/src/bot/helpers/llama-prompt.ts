@@ -33,6 +33,26 @@ export const drawingTool: QwenTool = {
   },
 };
 
+export const linkTool: QwenTool = {
+  type: "function",
+  function: {
+    name: "read_url",
+    description:
+      "Открыть ссылку из чата и прочитать страницу. Только если автор последнего сообщения спрашивает о том, что по ссылке, и без этого не ответить. Не для обычного разговора.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description:
+            "Ссылка точно так, как она написана в чате. Свои адреса не придумывай",
+        },
+      },
+      required: ["url"],
+    },
+  },
+};
+
 const buildSystemPrompt = (
   target: string,
   length: string,
@@ -84,7 +104,10 @@ export const systemPrompt = buildSystemPrompt(
 );
 
 // У Qwen4 ответы длиннее, а в диалоге несколько вопросов подряд
-export function buildQwenSystemPrompt(canDraw: boolean): string {
+export function buildQwenSystemPrompt(
+  canDraw: boolean,
+  canReadLinks = false,
+): string {
   const lines = [
     buildSystemPrompt(
       "последнее <target_message>",
@@ -96,6 +119,11 @@ export function buildQwenSystemPrompt(canDraw: boolean): string {
   if (canDraw) {
     lines.push(
       `- Ты умеешь рисовать и править фото. Когда просят нарисовать или что-то изменить на фото, вызывай ${drawingTool.function.name}, а не обещай картинку словами. Если рисовать не просят, просто отвечай.`,
+    );
+  }
+  if (canReadLinks) {
+    lines.push(
+      `- Ты умеешь читать страницы по ссылкам из чата. Когда спрашивают, что по ссылке, вызывай ${linkTool.function.name}, а не гадай по адресу.`,
     );
   }
   return lines.join("\n");

@@ -22,6 +22,7 @@ export async function createTestBot(
   t: { mock: typeof mock },
   environment: Record<string, string>,
   answer: (body: any) => unknown,
+  readLink: (url: string) => unknown = () => ({ ok: false }),
 ) {
   Object.assign(process.env, {
     NODE_ENV: "development",
@@ -40,6 +41,8 @@ export async function createTestBot(
     LLM_KEY: "",
     CF_ACCOUNT_ID: "",
     CF_AI_TOKEN: "",
+    LINK_WORKER_URL: "",
+    LINK_WORKER_KEY: "",
     ...environment,
   });
   const { llamaFeature } = await import("./llama.js");
@@ -73,6 +76,7 @@ export async function createTestBot(
 
   const drawn: string[] = [];
   const edited: string[] = [];
+  const opened: { url: string; key: string }[] = [];
   const requests: { url: string; body: any; key: string }[] = [];
   t.mock.method(axios, "post", (async (url: string, body: any, extra: any) => {
     if (url.includes("cloudflare")) {
@@ -87,6 +91,10 @@ export async function createTestBot(
           : "",
       );
       return { data: { result: { image: drawnPicture } } };
+    }
+    if (url.includes("worker.test")) {
+      opened.push({ url: body.url, key: extra.headers.Authorization });
+      return { data: readLink(body.url) };
     }
     requests.push({
       url,
@@ -173,5 +181,5 @@ export async function createTestBot(
       setTimeout(resolve, 10);
     });
   };
-  return { say, settled, requests, drawn, edited, sent, logs, stored };
+  return { say, settled, requests, opened, drawn, edited, sent, logs, stored };
 }
