@@ -7,9 +7,16 @@ import {
   findForeignWords,
   wantsOtherLanguage,
   type QwenMessage,
+  type QwenPhoto,
+  type QwenTool,
 } from "./qwen.js";
 
-type Body = { messages: QwenMessage[]; grammar?: string };
+type Body = {
+  messages: QwenMessage[];
+  grammar?: string;
+  tools?: QwenTool[];
+  tool_choice?: string;
+};
 
 const opening: QwenMessage[] = [{ role: "system", content: "характер" }];
 const options = {
@@ -62,9 +69,13 @@ function request(messageId: number, question: string, chatId = 1) {
     chatId,
     messageId,
     question,
+    mayDraw: true,
     buildTurn: async (afterId: number) => {
       after.push(afterId);
-      return `<target_message>${question}</target_message>`;
+      return {
+        text: `<target_message>${question}</target_message>`,
+        photos: [] as QwenPhoto[],
+      };
     },
   };
 }
@@ -142,16 +153,16 @@ test("a long dialog loses its older half once and stays valid", async (t) => {
     messages.map(({ role }) => role),
     ["system", "user", "assistant", "user", "assistant", "user"],
   );
-  assert.match(messages[1].content, /вопрос3/);
+  assert.match(String(messages[1].content), /вопрос3/);
 });
 
-test("one oversized exchange is forgotten completely", async (t) => {
+test("the latest exchange stays even when it is oversized", async (t) => {
   mockServer(t, () => reply("Да.", MAX_DIALOG_TOKENS + 1));
   const dialogs = new QwenDialogs(options);
   await askAndSend(dialogs, request(1, "раз"), "Да.");
   const next = request(2, "два");
   await dialogs.ask(next);
-  assert.deepEqual(next.after, [0]);
+  assert.deepEqual(next.after, [1]);
 });
 
 test("a dialog the server rejects is started again once", async (t) => {
@@ -293,4 +304,137 @@ test("wantsOtherLanguage", () => {
   ]) {
     assert.equal(wantsOtherLanguage(question), false, question);
   }
+});
+
+const drawingTool: QwenTool = {
+  type: "function",
+  function: { name: "draw_picture", description: "", parameters: {} },
+};
+
+function toolCall(argument: string, name = "draw_picture") {
+  return {
+    data: {
+      choices: [
+        {
+          message: {
+            content: "",
+            tool_calls: [{ function: { name, arguments: argument } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    },
+  };
+}
+
+test("a drawing request is returned and stays in the dialog as a tool call", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) =>
+    call === 1
+      ? toolCall('{"description":" рыжая\\n лиса ","caption":"Лови"}')
+      : reply("Ага."),
+  );
+  const dialogs = new QwenDialogs({ ...options, drawingTool });
+  const answer = await dialogs.ask(request(1, "нарисуй лису"));
+  assert.deepEqual(answer.drawing, {
+    description: "рыжая лиса",
+    caption: "Лови",
+  });
+  answer.remember("Лови", "нарисовано");
+  await dialogs.ask(request(2, "спасибо"));
+  assert.deepEqual(bodies[1].tools, bodies[0].tools);
+  const [call, result, caption] = bodies[1].messages.slice(2);
+  assert.equal(call.tool_calls?.[0].function.name, "draw_picture");
+  assert.deepEqual(
+    [result.role, result.tool_call_id, result.content],
+    ["tool", call.tool_calls?.[0].id, "нарисовано"],
+  );
+  assert.deepEqual(caption, { role: "assistant", content: "Лови" });
+});
+
+test("a broken or unwanted drawing request becomes a plain answer", async (t) => {
+  const good = '{"description":"лиса","caption":"а"}';
+  const cases = [
+    { call: toolCall("{broken"), mayDraw: true },
+    { call: toolCall('{"caption":"без описания"}'), mayDraw: true },
+    { call: toolCall(good, "other_tool"), mayDraw: true },
+    { call: toolCall(good), mayDraw: false },
+    { call: reply('<tool_call>{"name":"draw_picture"'), mayDraw: true },
+  ];
+  for (const { call, mayDraw } of cases) {
+    const { bodies, post } = mockServer(t, (body) =>
+      body.tool_choice === "none" ? reply("Просто ответ.") : call,
+    );
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask({ ...request(1, "ну"), mayDraw });
+    assert.equal(answer.drawing, undefined);
+    assert.equal(answer.text, "Просто ответ.");
+    assert.equal(bodies.length, 2);
+    assert.match(bodies[1].grammar ?? "", /\[\^<\]/);
+    post.mock.restore();
+  }
+});
+
+test("photos go before the text and are not checked for foreign words", async (t) => {
+  const { bodies } = mockServer(t, () => reply("Вывеска sale."));
+  const dialogs = new QwenDialogs(options);
+  const seen: (string | undefined)[] = [];
+  const withPhoto = (id: number, photos: QwenPhoto[]) => ({
+    ...request(id, "что тут?"),
+    buildTurn: async (_afterId: number, latestPhotoId?: string) => {
+      seen.push(latestPhotoId);
+      return { text: "вопрос", photos };
+    },
+  });
+  const answer = await dialogs.ask(
+    withPhoto(1, [
+      { id: "a", dataUrl: "data:a" },
+      { id: "b", dataUrl: "data:b" },
+    ]),
+  );
+  answer.remember("Вывеска sale.");
+  await dialogs.ask(withPhoto(2, []));
+  assert.equal(answer.photos, 2);
+  assert.deepEqual(bodies[0].messages[1].content, [
+    { type: "image_url", image_url: { url: "data:a" } },
+    { type: "image_url", image_url: { url: "data:b" } },
+    { type: "text", text: "вопрос" },
+  ]);
+  assert.deepEqual(seen, [undefined, "b"]);
+  assert.equal(bodies.length, 2);
+});
+
+test("a short reasoning gets its own token budget", async (t) => {
+  const { post } = mockServer(t, () => reply("Да."));
+  await new QwenDialogs({ ...options, think: true }).ask(request(1, "раз"));
+  const body = post.mock.calls[0].arguments[1] as unknown as {
+    max_tokens: number;
+    chat_template_kwargs: object;
+  };
+  assert.equal(body.max_tokens, 1000);
+  assert.deepEqual(body.chat_template_kwargs, {
+    enable_thinking: true,
+    reasoning_effort: "low",
+  });
+});
+
+const rejectedPhoto = (id: number) => ({
+  ...request(id, "что тут?"),
+  buildTurn: async (_after: number, _latest?: string, without?: boolean) => ({
+    text: without ? "без фото" : "с фото",
+    photos: without ? [] : [{ id: "a", dataUrl: "data:a" }],
+  }),
+});
+
+test("a rejected photo is dropped and the question is still answered", async (t) => {
+  const { bodies } = mockServer(t, (body) =>
+    JSON.stringify(body).includes("image_url") ? failure(400) : reply("Да."),
+  );
+  const dialogs = new QwenDialogs(options);
+  const first = await dialogs.ask(rejectedPhoto(1));
+  first.remember("Да.");
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].messages[1].content, "без фото");
+  await dialogs.ask(rejectedPhoto(2)); // с диалогом, без диалога, без фото
+  assert.equal(bodies.length, 5);
 });

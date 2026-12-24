@@ -34,6 +34,9 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
     // Qwen4 на llama-server. Заданы адрес и ключ: отвечает она, иначе прежняя Ollama
     LLM_URL: z.string().trim().default(""),
     LLM_KEY: z.string().trim().default(""),
+    // Рисование через Cloudflare Workers AI. Без обоих значений бот не рисует
+    CF_ACCOUNT_ID: z.string().trim().default(""),
+    CF_AI_TOKEN: z.string().trim().default(""),
     FURRY_PATH: z.string().default("/app/furry/"),
     YTDLP_PATH: z.string().default("/usr/local/bin/yt-dlp"),
     FFMPEG_PATH: z.string().default("/usr/bin/ffmpeg"),

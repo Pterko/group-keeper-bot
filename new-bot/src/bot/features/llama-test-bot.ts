@@ -3,6 +3,12 @@ import { Bot } from "grammy";
 import type { mock } from "node:test";
 import type { Context } from "#root/bot/context.js";
 
+export function photoSizes(id: string) {
+  return [
+    { file_id: id, file_unique_id: id, width: 800, height: 600, file_size: 1 },
+  ];
+}
+
 // Настоящий обработчик бота, вместо Telegram, базы и модели подставные ответы.
 // Настройки читаются при импорте, поэтому у каждого режима свой файл с тестами.
 export async function createTestBot(
@@ -25,34 +31,63 @@ export async function createTestBot(
     OLLAMA_TOKEN: "old-key",
     LLM_URL: "",
     LLM_KEY: "",
+    CF_ACCOUNT_ID: "",
+    CF_AI_TOKEN: "",
     ...environment,
   });
   const { llamaFeature } = await import("./llama.js");
   const { chatMessageModel } = await import("#root/models/chatMessage.js");
+  const { pictureCountModel } = await import("#root/models/pictureCount.js");
+  const counts = new Map<string, number>();
+  t.mock.method(pictureCountModel, "findById", (async (key: string) => ({
+    count: counts.get(key) ?? 0,
+  })) as any);
+  t.mock.method(pictureCountModel, "updateOne", (async ({ _id }: any) => {
+    counts.set(_id, (counts.get(_id) ?? 0) + 1);
+  }) as any);
 
   const stored: any[] = [];
   const save = async (document: any) => {
     stored.push(structuredClone(document));
   };
   t.mock.method(chatMessageModel, "create", save as any);
-  t.mock.method(chatMessageModel, "find", (({ chatId }: any) => ({
+  t.mock.method(chatMessageModel, "find", (({ chatId, $or }: any) => ({
     sort: () => ({
       limit: async (count: number) =>
         stored
-          .filter((document) => document.chatId === chatId)
+          .filter(
+            ({ chatId: id, message }) =>
+              id === chatId && (message.text || ($or && message.photo)),
+          )
           .reverse()
           .slice(0, count),
     }),
   })) as any);
 
+  const drawn: string[] = [];
   const requests: { url: string; body: any; key: string }[] = [];
   t.mock.method(axios, "post", (async (url: string, body: any, extra: any) => {
+    if (url.includes("cloudflare")) {
+      const prompt = body.get("prompt");
+      if (prompt === "сбой") {
+        throw new Error("Cloudflare is down");
+      }
+      drawn.push(prompt);
+      return { data: { result: { image: "anBlZw==" } } };
+    }
     requests.push({
       url,
       body: structuredClone(body),
       key: extra.headers.Authorization,
     });
     return { data: answer(body) };
+  }) as any);
+
+  t.mock.method(axios, "get", (async (url: string) => {
+    if (url.endsWith("lost")) {
+      throw Object.assign(new Error("Request failed"), { config: { url } });
+    }
+    return { data: Buffer.from(url.split("/").pop() ?? "") };
   }) as any);
 
   const logs: string[] = [];
@@ -71,6 +106,17 @@ export async function createTestBot(
     } as any,
   });
   bot.api.config.use((async (_previous: any, method: string, payload: any) => {
+    if (method === "getFile") {
+      return { ok: true, result: { file_path: payload.file_id } };
+    }
+    if (method === "sendPhoto") {
+      nextId += 1;
+      sent.push({ ...payload, id: nextId });
+      return {
+        ok: true,
+        result: { message_id: nextId, photo: photoSizes("drawn") },
+      };
+    }
     if (method !== "sendMessage") {
       return { ok: true, result: true };
     }
@@ -86,14 +132,15 @@ export async function createTestBot(
   });
   bot.use(llamaFeature);
 
-  const say = async (name: string, text: string) => {
+  const say = async (name: string, text?: string, extra: object = {}) => {
     nextId += 1;
     const message = {
       message_id: nextId,
       date: 1_700_000_000,
       chat: { id: 7, type: "supergroup", title: "test" },
-      from: { id: 50, is_bot: false, first_name: name },
-      text,
+      from: { id: name === "Боря" ? 51 : 50, is_bot: false, first_name: name },
+      ...(text === undefined ? {} : { text }),
+      ...extra,
     };
     await save({ chatId: 7, userId: 50, message });
     await bot.handleUpdate({ update_id: nextId, message } as any);
@@ -110,5 +157,5 @@ export async function createTestBot(
       setTimeout(resolve, 10);
     });
   };
-  return { say, settled, requests, sent, logs, stored };
+  return { say, settled, requests, drawn, sent, logs, stored };
 }

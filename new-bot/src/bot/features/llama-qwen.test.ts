@@ -5,7 +5,7 @@ import { createTestBot } from "./llama-test-bot.js";
 test("with LLM_URL and LLM_KEY the bot keeps one growing Qwen dialog", async (t) => {
   const bot = await createTestBot(
     t,
-    { LLM_URL: "http://llm.test:18435", LLM_KEY: "new-key" },
+    { LLM_URL: "http://llm.test:8080", LLM_KEY: "new-key" },
     () => ({
       choices: [
         {
@@ -26,7 +26,7 @@ test("with LLM_URL and LLM_KEY the bot keeps one growing Qwen dialog", async (t)
 
   assert.equal(bot.requests.length, 2);
   const [first, second] = bot.requests;
-  assert.equal(first.url, "http://llm.test:18435/v1/chat/completions");
+  assert.equal(first.url, "http://llm.test:8080/v1/chat/completions");
   assert.equal(first.key, "Bearer new-key");
   assert.match(first.body.messages[0].content, /не длиннее 500 символов/);
   assert.match(first.body.messages.at(-1).content, /Аня: всем привет/);
