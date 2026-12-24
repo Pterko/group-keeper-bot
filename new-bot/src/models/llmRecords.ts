@@ -1,7 +1,5 @@
 import mongoose from "mongoose";
 
-const TEXTS_KEPT_SECONDS = 30 * 24 * 60 * 60;
-
 // Один запрос к модели: только цифры, без текста переписки. Отсюда берёт данные дашборд
 const requestSchema = new mongoose.Schema(
   {
@@ -35,7 +33,7 @@ const requestSchema = new mongoose.Schema(
 );
 requestSchema.index({ finishedAt: 1 });
 
-// Тексты лежат отдельно, чтобы у дашборда не было к ним доступа. База удаляет их сама
+// Тексты лежат отдельно, чтобы у дашборда не было к ним доступа
 const textSchema = new mongoose.Schema(
   {
     _id: { type: mongoose.Schema.Types.ObjectId, required: true }, // как у запроса
@@ -46,7 +44,6 @@ const textSchema = new mongoose.Schema(
   },
   { collection: "llmTexts", versionKey: false },
 );
-textSchema.index({ at: 1 }, { expireAfterSeconds: TEXTS_KEPT_SECONDS });
 
 const startSchema = new mongoose.Schema(
   { at: { type: Date, required: true }, version: String },

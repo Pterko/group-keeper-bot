@@ -4,12 +4,11 @@ import { AxiosError } from "axios";
 import { setTestEnvironment } from "#root/bot/features/llama-test-bot.js";
 
 setTestEnvironment();
-const { botStartModel, botStateModel } = await import(
+const { botStartModel, botStateModel, llmTextModel } = await import(
   "#root/models/llmRecords.js"
 );
-const { EmptyAnswerError, failReasonOf, startHeartbeat } = await import(
-  "./llm-records.js"
-);
+const { EmptyAnswerError, failReasonOf, startHeartbeat, stopDeletingTexts } =
+  await import("./llm-records.js");
 
 test("failures are told apart", () => {
   const withStatus = (status: number) =>
@@ -54,4 +53,23 @@ test("the heartbeat reports a model that stays silent, not a single miss", async
   );
   assert.equal(states[0].unanswered, 1);
   assert.equal(states[0].oldestAskedAt, 5);
+});
+
+test("the bot keeps trying until the database stops deleting texts", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const codes = [undefined, 13, 27];
+  const drop = t.mock.method(
+    llmTextModel.collection,
+    "dropIndex",
+    (async () => {
+      throw Object.assign(new Error("x"), { code: codes.shift() });
+    }) as any,
+  );
+  await stopDeletingTexts();
+  for (let index = 0; index < 4; index += 1) {
+    t.mock.timers.tick(600_000);
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise(setImmediate);
+  }
+  assert.equal(drop.mock.callCount(), 3);
 });

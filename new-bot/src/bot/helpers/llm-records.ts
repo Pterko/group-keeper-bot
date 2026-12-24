@@ -92,6 +92,24 @@ export async function saveRecord(
   }
 }
 
+const RETRY_MS = 10 * 60_000;
+
+// Раньше база удаляла тексты через 30 дней. Индекс, который это делал, остался в уже
+// созданных базах, снимаем его. Убрать, когда все боты обновятся
+export async function stopDeletingTexts(): Promise<void> {
+  try {
+    await llmTextModel.collection.dropIndex("at_1");
+    logger.info({ msg: "llm texts are kept forever now" });
+  } catch (error) {
+    const { code, name } = error as { code?: number; name?: string };
+    // 26 и 27: коллекции или индекса уже нет
+    if (code !== 26 && code !== 27) {
+      logger.error({ msg: "llm texts may still expire", error: name, code });
+      setTimeout(() => void stopDeletingTexts(), RETRY_MS).unref();
+    }
+  }
+}
+
 const HEARTBEAT_MS = 30_000;
 
 export type BotLoad = { unanswered: number; oldestAskedAt?: number };
