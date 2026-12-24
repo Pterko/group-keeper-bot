@@ -330,13 +330,16 @@ function toolCall(argument: string, name = "draw_picture") {
 test("a drawing request is returned and stays in the dialog as a tool call", async (t) => {
   const { bodies } = mockServer(t, (_body, call) =>
     call === 1
-      ? toolCall('{"description":" рыжая\\n лиса ","caption":"Лови"}')
+      ? toolCall(
+          '{"description":" рыжая\\n лиса ","format":"portrait","caption":"Лови"}',
+        )
       : reply("Ага."),
   );
   const dialogs = new QwenDialogs({ ...options, drawingTool });
   const answer = await dialogs.ask(request(1, "нарисуй лису"));
   assert.deepEqual(answer.drawing, {
     description: "рыжая лиса",
+    format: "portrait",
     caption: "Лови",
     editPhoto: false,
   });
@@ -347,11 +350,34 @@ test("a drawing request is returned and stays in the dialog as a tool call", asy
   assert.deepEqual(bodies[1].tools, bodies[0].tools);
   const [call, result, caption] = bodies[1].messages.slice(2);
   assert.equal(call.tool_calls?.[0].function.name, "draw_picture");
+  assert.match(
+    call.tool_calls?.[0].function.arguments ?? "",
+    /"format":"portrait"/,
+  );
   assert.deepEqual(
     [result.role, result.tool_call_id, result.content],
     ["tool", call.tool_calls?.[0].id, "нарисовано"],
   );
   assert.deepEqual(caption, { role: "assistant", content: "Лови" });
+});
+
+test("an unknown picture format becomes a square", async (t) => {
+  for (const [format, expected] of [
+    ['," format":1', "square"],
+    ["", "square"],
+    [',"format":null', "square"],
+    [',"format":"круглая"', "square"],
+    [',"format":" Landscape"', "landscape"],
+  ]) {
+    const { post } = mockServer(t, () =>
+      toolCall(`{"description":"лиса","caption":"а"${format}}`),
+    );
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask(request(1, "нарисуй лису"));
+    assert.equal(answer.drawing?.format, expected);
+    post.mock.restore();
+  }
 });
 
 test("a broken or unwanted drawing request becomes a plain answer", async (t) => {

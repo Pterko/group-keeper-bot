@@ -490,6 +490,7 @@ async function draw(
     const picture = await drawPicture(
       { accountId: config.CF_ACCOUNT_ID, token: config.CF_AI_TOKEN },
       drawing.description,
+      drawing.format,
       drawing.editPhoto ? lastPicture : undefined,
     );
     // Картинка уже есть: из-за сбоя счётчика её не выбрасываем

@@ -30,6 +30,7 @@ export type QwenPhoto = { id: string; dataUrl: string };
 // Просьба модели нарисовать картинку
 export type QwenDrawing = {
   description: string;
+  format: string; // square, portrait или landscape
   caption: string;
   editPhoto: boolean; // изменить последнее фото, а не рисовать с нуля
 };
@@ -226,6 +227,12 @@ function parseLink(
   }
 }
 
+// В диалоге остаётся только то, что разрешено инструментом: модель повторяет свои вызовы
+function toPictureFormat(value: unknown): string {
+  const format = String(value).trim().toLowerCase();
+  return format === "portrait" || format === "landscape" ? format : "square";
+}
+
 function parseDrawing(
   calls: Partial<QwenToolCall>[] | undefined,
   tool?: QwenTool,
@@ -239,6 +246,7 @@ function parseDrawing(
   try {
     const {
       description,
+      format,
       caption,
       edit_photo: editPhoto,
     } = JSON.parse(call.function.arguments);
@@ -250,6 +258,7 @@ function parseDrawing(
         .replaceAll(/\s+/g, " ")
         .trim()
         .slice(0, MAX_DESCRIPTION_LENGTH),
+      format: toPictureFormat(format),
       caption: typeof caption === "string" ? caption.trim() : "",
       editPhoto: editPhoto === true || editPhoto === "true",
     };
@@ -435,6 +444,7 @@ export class QwenDialogs {
                       {
                         edit_photo: drawing.editPhoto,
                         description: drawing.description,
+                        format: drawing.format,
                         caption: drawing.caption,
                       },
                       drawn?.result ?? "Готово.",
