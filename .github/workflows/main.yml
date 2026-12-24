@@ -34,17 +34,34 @@ jobs:
       # - run: cd new-bot && npm run lint
       # - run: cd new-bot && npm run typecheck
 
-      # Build Docker Image
-      - name: Build Docker image
-        run: docker build  -t ghcr.io/pterko/group-keeper-bot:${{ github.ref_name }} .
-
       # Log in to GitHub Container Registry
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
-      # Push Docker Image with branch name
-      - name: Push Docker image with branch name
-        run: docker push ghcr.io/pterko/group-keeper-bot:${{ github.ref_name }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Set Debian package refresh month
+        id: apt-cache
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test and publish Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          pull: true
+          outputs: type=registry,compression=gzip,compression-level=9
+          tags: ghcr.io/pterko/group-keeper-bot:${{ github.ref_name }}
+          build-args: |
+            APT_REFRESH_MONTH=${{ steps.apt-cache.outputs.month }}
+            APP_VERSION=${{ github.sha }}
+          no-cache-filters: yt-dlp
+          cache-from: |
+            type=gha,scope=group-keeper-bot
+            type=registry,ref=ghcr.io/pterko/group-keeper-bot:${{ github.ref_name }}
+          cache-to: |
+            type=inline
+            type=gha,scope=group-keeper-bot,mode=max,ignore-error=true
 
   # auto-merge:
   #   if: github.event_name == 'pull_request' && github.actor == 'dependabot[bot]'

@@ -2,6 +2,7 @@ import { URL } from 'node:url';
 import newrelic from "newrelic";
 import fs from 'node:fs/promises';
 import { Composer, InputFile, InlineKeyboard, InlineQueryResultBuilder } from "grammy";
+import { quietly } from "#root/bot/helpers/stray-errors.js";
 import type { Context } from "#root/bot/context.js";
 import { logHandle } from "#root/bot/helpers/logging.js";
 import { extractYoutubeVideoId, fetchYoutubeVideoMetadata, fetchYoutubeVideoUrl } from "../helpers/youtube.js";
@@ -179,7 +180,7 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
 
   if (hostname === "instagram.com") {
     if (ctx.chat?.id) {
-      ctx.replyWithChatAction("upload_video");
+      quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
     if (isVideoRequired){
       // Top-priority attempt: internal loadvidapi resolver
@@ -243,7 +244,7 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
       return { success: false };
     }
     if (ctx.chat?.id) {
-      ctx.replyWithChatAction("upload_video");
+      quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
     if (isVideoRequired){
       // Top-priority attempt: internal loadvidapi resolver
@@ -294,7 +295,7 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
   // Twitter parsing
   if (hostname == "twitter.com" || hostname == "x.com") {
     if (ctx.chat?.id) {
-      ctx.replyWithChatAction("upload_video");
+      quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
     if (isVideoRequired) {
       // Top-priority attempt: internal loadvidapi resolver
@@ -323,7 +324,7 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
   // is skipped entirely and TikTok links are ignored, exactly as before
   if (loadVidApi && (hostname === "tiktok.com" || hostname === "vm.tiktok.com" || hostname === "vt.tiktok.com")) {
     if (ctx.chat?.id) {
-      ctx.replyWithChatAction("upload_video");
+      quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
     if (isVideoRequired) {
       videoFilePath = await tryLoadVidApi(url, ctx);
@@ -345,7 +346,7 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
       return { success: false };
     }
     if (ctx.chat?.id) {
-      ctx.replyWithChatAction("upload_video");
+      quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
 
     const downloadedVideoPath = await downloadVideo(url);

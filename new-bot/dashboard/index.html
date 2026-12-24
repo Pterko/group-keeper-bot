@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Keeperbot: как работает бот</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Keeperbot</h1>
+        <p class="stale" id="stale" role="status">Загружаю данные</p>
+      </header>
+      <section class="now" aria-label="Сейчас">
+        <div class="verdict" id="verdict" role="status"></div>
+        <div id="now"></div>
+      </section>
+      <div class="filters">
+        <div class="seg" id="period" role="group" aria-label="Период"></div>
+        <select id="chat" aria-label="Чат"></select>
+        <select id="user" aria-label="Человек"></select>
+        <select id="bot" aria-label="Бот"></select>
+      </div>
+      <p class="sub since" id="since" hidden></p>
+      <section
+        class="tiles"
+        id="tiles"
+        aria-label="Главное за период"
+      ></section>
+      <section class="grid" id="grid"></section>
+    </main>
+    <div id="tip" role="status"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

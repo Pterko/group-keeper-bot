@@ -9,12 +9,18 @@ import { logger } from "#root/logger.js";
 import { createServer } from "#root/server/index.js";
 import { connectToDatabase } from "#root/db.js";
 import { run } from "@grammyjs/runner";
+import { startHeartbeat } from "#root/bot/helpers/llm-records.js";
+import { isLlamaAlive, llamaLoad } from "#root/bot/features/llama.js";
+import { surviveStrayErrors } from "#root/bot/helpers/stray-errors.js";
 
+
+surviveStrayErrors();
 
 try {
   await connectToDatabase();
   const bot = createBot(config.BOT_TOKEN);
   const server = await createServer(bot);
+  startHeartbeat(isLlamaAlive, llamaLoad);
 
   // Graceful shutdown
   onShutdown(async () => {
@@ -37,12 +43,19 @@ try {
       allowed_updates: config.BOT_ALLOWED_UPDATES,
     });
   } else if (config.BOT_MODE === "polling") {
-    await run(bot, {
+    const runner = run(bot, {
       runner: {
         fetch: {
           allowed_updates: config.BOT_ALLOWED_UPDATES,
-        }
+        },
+        // Иначе после долгого сбоя сети пауза между попытками растёт до часов
+        retryInterval: "quadratic",
       }
+    });
+    // Без получения сообщений бот бесполезен: выходим, Docker запустит заново
+    runner.task()?.catch((error) => {
+      logger.error({ msg: "polling stopped", error: String(error) });
+      process.exit(1);
     });
     await bot.init();
     

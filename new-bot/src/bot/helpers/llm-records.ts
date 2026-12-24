@@ -1,0 +1,153 @@
+import axios from "axios";
+import { GrammyError, HttpError } from "grammy";
+import mongoose from "mongoose";
+import { logger } from "#root/logger.js";
+import {
+  botStartModel,
+  botStateModel,
+  llmRequestModel,
+  llmTextModel,
+} from "#root/models/llmRecords.js";
+
+export type FailReason =
+  | "unreachable"
+  | "timeout"
+  | "rejected"
+  | "empty"
+  | "telegram"
+  | "other";
+
+export class EmptyAnswerError extends Error {
+  constructor() {
+    super("empty answer from llm");
+  }
+}
+
+export function failReasonOf(error: unknown): FailReason {
+  if (error instanceof EmptyAnswerError) {
+    return "empty";
+  }
+  if (error instanceof GrammyError || error instanceof HttpError) {
+    return "telegram";
+  }
+  if (!axios.isAxiosError(error)) {
+    return "other";
+  }
+  if (error.code === "ECONNABORTED" || error.response?.status === 504) {
+    return "timeout";
+  }
+  const status = error.response?.status ?? 0;
+  return status >= 400 && status < 500 && status !== 429
+    ? "rejected"
+    : "unreachable";
+}
+
+export type LlmRecord = {
+  chatId: number;
+  chatTitle: string;
+  isPrivate: boolean;
+  userId?: number;
+  userName?: string;
+  own: boolean;
+  askedAt: number;
+  startedAt: number;
+  finishedAt: number;
+  modelMs: number;
+  kind: "text" | "photo" | "link" | "draw" | "edit";
+  fail?: FailReason;
+  drawProblem?: string;
+  linkProblem?: string;
+  retried?: boolean;
+  picture?: boolean;
+  model?: string;
+  cachedTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  readMs?: number;
+  writeMs?: number;
+  newDialog?: boolean;
+  trimmed?: boolean;
+};
+
+export type LlmTexts = { question: string; tools: string[]; answer?: string };
+
+// Учёт не должен задерживать или ломать ответ: ждать запись не нужно, сбой уходит в лог
+export async function saveRecord(
+  record: LlmRecord,
+  texts: LlmTexts,
+): Promise<void> {
+  const _id = new mongoose.Types.ObjectId();
+  const results = await Promise.allSettled([
+    llmRequestModel.create({ _id, ...record }),
+    llmTextModel.create({ _id, at: record.askedAt, ...texts }),
+  ]);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      // В тексте ошибки базы бывает сам документ, поэтому пишем только её имя
+      logger.error({
+        msg: "llm record not saved",
+        error: result.reason instanceof Error ? result.reason.name : "unknown",
+      });
+    }
+  }
+}
+
+const HEARTBEAT_MS = 30_000;
+
+export type BotLoad = { unanswered: number; oldestAskedAt?: number };
+
+// Раз в полминуты записывает, что бот жив, отвечает ли модель и сколько вопросов ждёт
+export function startHeartbeat(
+  isModelAlive: () => Promise<boolean>,
+  load: () => BotLoad,
+): void {
+  const startedAt = Date.now();
+  const version = process.env.APP_VERSION || "local";
+  let firstFailAt: number | undefined;
+  let failures = 0;
+
+  const beat = async () => {
+    if (await isModelAlive()) {
+      firstFailAt = undefined;
+      failures = 0;
+    } else {
+      firstFailAt ??= Date.now();
+      failures += 1;
+    }
+    const { unanswered, oldestAskedAt } = load();
+    // null, а не undefined: иначе в базе осталось бы прежнее значение
+    await botStateModel.updateOne(
+      { _id: "bot" },
+      {
+        $set: {
+          seenAt: Date.now(),
+          startedAt,
+          version,
+          // Одна неудачная проверка ещё не сбой
+          modelDownSince: failures > 1 ? firstFailAt : null,
+          unanswered,
+          oldestAskedAt: oldestAskedAt ?? null,
+        },
+      },
+      { upsert: true },
+    );
+  };
+  const report = (error: unknown) =>
+    logger.error({
+      msg: "bot state not saved",
+      error: error instanceof Error ? error.name : "unknown",
+    });
+
+  let isBeating = false;
+  const tick = async () => {
+    if (isBeating) {
+      return;
+    }
+    isBeating = true;
+    await beat().catch(report);
+    isBeating = false;
+  };
+  void botStartModel.create({ at: startedAt, version }).catch(report);
+  void tick();
+  setInterval(tick, HEARTBEAT_MS).unref();
+}

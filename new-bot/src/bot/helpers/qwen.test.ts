@@ -1,0 +1,521 @@
+import assert from "node:assert/strict";
+import { test, type mock } from "node:test";
+import axios, { AxiosError, type AxiosResponse } from "axios";
+import {
+  MAX_DIALOG_TOKENS,
+  QwenDialogs,
+  findForeignWords,
+  wantsOtherLanguage,
+  type QwenMessage,
+  type QwenPhoto,
+  type QwenTool,
+} from "./qwen.js";
+
+type Body = {
+  messages: QwenMessage[];
+  grammar?: string;
+  tools?: QwenTool[];
+  tool_choice?: string;
+};
+
+const opening: QwenMessage[] = [{ role: "system", content: "характер" }];
+const options = {
+  url: "http://llm.test/",
+  key: "secret",
+  opening,
+  trim: (answer: string) => answer.trim().slice(0, 40),
+};
+
+function reply(content: string, totalTokens = 100) {
+  return {
+    data: {
+      choices: [{ message: { content }, finish_reason: "stop" }],
+      usage: { total_tokens: totalTokens },
+      timings: { cache_n: 7, prompt_n: 3, predicted_n: 5 },
+    },
+  };
+}
+
+function failure(status: number) {
+  return new AxiosError("failed", "ERR", undefined, undefined, {
+    status,
+  } as AxiosResponse);
+}
+
+function mockServer(
+  t: { mock: typeof mock },
+  answer: (body: Body, call: number) => unknown,
+) {
+  const bodies: Body[] = [];
+  const post = t.mock.method(
+    axios,
+    "post",
+    async (_url: string, body: Body) => {
+      bodies.push(structuredClone(body));
+      const result = answer(body, bodies.length);
+      if (result instanceof Error) {
+        throw result;
+      }
+      return result;
+    },
+  );
+  return { bodies, post };
+}
+
+function request(messageId: number, question: string, chatId = 1) {
+  const after: number[] = [];
+  return {
+    after,
+    chatId,
+    messageId,
+    question,
+    mayUseTools: true,
+    buildTurn: async (afterId: number) => {
+      after.push(afterId);
+      return {
+        text: `<target_message>${question}</target_message>`,
+        photos: [] as QwenPhoto[],
+      };
+    },
+  };
+}
+
+async function askAndSend(
+  dialogs: QwenDialogs,
+  question: ReturnType<typeof request>,
+  sentText: string,
+) {
+  const answer = await dialogs.ask(question);
+  answer.remember(sentText);
+}
+
+test("the dialog only grows at the end, so the model can reuse its cache", async (t) => {
+  const { bodies, post } = mockServer(t, () => reply("Привет."));
+  const dialogs = new QwenDialogs(options);
+
+  const first = request(10, "раз");
+  await askAndSend(dialogs, first, "Привет.");
+  const second = request(20, "два");
+  await askAndSend(dialogs, second, "Привет.");
+
+  assert.deepEqual(first.after, [0]);
+  assert.deepEqual(second.after, [10]);
+  assert.deepEqual(bodies[1].messages.slice(0, 2), bodies[0].messages);
+  assert.deepEqual(
+    bodies[1].messages.map(({ role }) => role),
+    ["system", "user", "assistant", "user"],
+  );
+  const [url, , requestConfig] = post.mock.calls[0].arguments as unknown as [
+    string,
+    Body,
+    { headers: { Authorization: string }; maxRedirects: number },
+  ];
+  assert.equal(url, "http://llm.test/v1/chat/completions");
+  assert.equal(requestConfig.headers.Authorization, "Bearer secret");
+  assert.equal(requestConfig.maxRedirects, 0);
+});
+
+test("chats do not see each other", async (t) => {
+  const { bodies } = mockServer(t, () => reply("Ага."));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(10, "тайна", 1), "Ага.");
+  await dialogs.ask(request(10, "вопрос", 2));
+  assert.equal(JSON.stringify(bodies[1]).includes("тайна"), false);
+});
+
+test("an unsent or failed answer leaves the dialog unchanged", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) =>
+    call === 2 ? failure(502) : reply("Ну."),
+  );
+  const dialogs = new QwenDialogs(options);
+  await dialogs.ask(request(10, "не отправлен"));
+  await assert.rejects(dialogs.ask(request(20, "сбой")));
+  const third = request(30, "третий");
+  await dialogs.ask(third);
+  assert.deepEqual(third.after, [0]);
+  assert.equal(bodies[2].messages.length, 2);
+});
+
+test("a long dialog loses its older half once and stays valid", async (t) => {
+  let tokens = 100;
+  const { bodies } = mockServer(t, () => reply("Да.", tokens));
+  const dialogs = new QwenDialogs(options);
+  for (const id of [1, 2, 3, 4]) {
+    tokens = id === 4 ? MAX_DIALOG_TOKENS + 1 : 100;
+    // eslint-disable-next-line no-await-in-loop
+    await askAndSend(dialogs, request(id, `вопрос${id}`), "Да.");
+  }
+  const next = request(5, "вопрос5");
+  await dialogs.ask(next);
+  const { messages } = bodies[4];
+  assert.deepEqual(next.after, [4]);
+  assert.deepEqual(
+    messages.map(({ role }) => role),
+    ["system", "user", "assistant", "user", "assistant", "user"],
+  );
+  assert.match(String(messages[1].content), /вопрос3/);
+});
+
+test("the latest exchange stays even when it is oversized", async (t) => {
+  mockServer(t, () => reply("Да.", MAX_DIALOG_TOKENS + 1));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(1, "раз"), "Да.");
+  const next = request(2, "два");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [1]);
+});
+
+test("a dialog the server rejects is started again once", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) =>
+    call === 2 ? failure(400) : reply("Да."),
+  );
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(1, "раз"), "Да.");
+  const next = request(2, "два");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [1, 0]);
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[2].messages.length, 2);
+});
+
+test("a rejected first question fails without a loop", async (t) => {
+  const { bodies } = mockServer(t, () => failure(400));
+  await assert.rejects(new QwenDialogs(options).ask(request(1, "раз")));
+  assert.equal(bodies.length, 1);
+});
+
+test("an idle dialog starts again from recent messages", async (t) => {
+  mockServer(t, () => reply("Да."));
+  let now = 0;
+  const dialogs = new QwenDialogs(options, () => now);
+  await askAndSend(dialogs, request(1, "раз"), "Да.");
+  now = 7 * 60 * 60 * 1000;
+  const next = request(2, "два");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [0]);
+});
+
+test("foreign words cause one retry with Russian letters only", async (t) => {
+  const { bodies } = mockServer(t, ({ grammar }) =>
+    reply(grammar ? "Вкус отличный." : "Отличный taste 除了."),
+  );
+  const answer = await new QwenDialogs(options).ask(request(1, "как еда?"));
+  assert.equal(answer.text, "Вкус отличный.");
+  assert.equal(answer.retried, true);
+  assert.deepEqual(answer.foreignWords, ["taste", "除了"]);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1].messages, bodies[0].messages);
+});
+
+test("the first answer survives a failed or empty retry", async (t) => {
+  for (const bad of [failure(500), reply("")]) {
+    const { post } = mockServer(t, ({ grammar }) =>
+      grammar ? bad : reply("Отличный taste."),
+    );
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await new QwenDialogs(options).ask(request(1, "как еда?"));
+    assert.equal(answer.text, "Отличный taste.");
+    assert.equal(answer.retried, false);
+    post.mock.restore();
+  }
+});
+
+test("another language is allowed when the person asks for it", async (t) => {
+  const { bodies } = mockServer(t, () => reply("The cat sleeps."));
+  await new QwenDialogs(options).ask(
+    request(1, "Гуф, переведи на английский: кот спит"),
+  );
+  assert.equal(bodies.length, 1);
+});
+
+test("a foreign word in the part that is cut off does not cost a retry", async (t) => {
+  const { bodies } = mockServer(t, () => reply(`${"да ".repeat(20)}taste`));
+  await new QwenDialogs(options).ask(request(1, "как еда?"));
+  assert.equal(bodies.length, 1);
+});
+
+test("the question right after a translation may stay in that language", async (t) => {
+  const { bodies } = mockServer(t, () => reply("the cat sleeps"));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(
+    dialogs,
+    request(1, "переведи на английский: кот спит"),
+    "the cat sleeps",
+  );
+  await askAndSend(
+    dialogs,
+    request(2, "а теперь про собаку"),
+    "the dog sleeps",
+  );
+  assert.equal(bodies.length, 2);
+  await dialogs.ask(request(3, "как дела?"));
+  assert.equal(bodies.length, 4);
+});
+
+test("questions queued out of order do not move the dialog back", async (t) => {
+  mockServer(t, () => reply("Да."));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(105, "поздний"), "Да.");
+  await askAndSend(dialogs, request(100, "ранний"), "Да.");
+  const next = request(110, "следующий");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [105]);
+});
+
+test("findForeignWords", () => {
+  const cases: [string, string, string[]][] = [
+    ["Обычный ответ, 100% ёж!", "", []],
+    ["нибудьnice и vision", "", ["нибудьnice", "vision"]],
+    ["Купи Windows, там wifi", "", []],
+    ["Запусти `git log`, см. https://example.com/abc", "", []],
+    ["Это deciding момент", "@vasya: deciding", []],
+    [
+      "Твой message дошёл",
+      "<target_message>\nТекст: ну\n</target_message>",
+      ["message"],
+    ],
+    ["Спроси @some_user", "", []],
+    ["Учи Python, бери RTX 4070, в XXI веке без VPN никак", "", []],
+    ["Скачай mp3 на 5 mb", "", []],
+    ["Гарна ідея, треба її обміркувати", "", []],
+    ["Such secret", "", ["secret"]],
+    ["котBORISа", "", ["котBORISа"]],
+  ];
+  for (const [answer, chat, expected] of cases) {
+    assert.deepEqual(findForeignWords(answer, chat), expected, answer);
+  }
+});
+
+test("wantsOtherLanguage", () => {
+  for (const question of [
+    "гуф скажи это по-английски",
+    "Гуфовский, переведи: привет",
+    "гуф как будет по-японски кот",
+    "Гуф, what is love?",
+  ]) {
+    assert.equal(wantsOtherLanguage(question), true, question);
+  }
+  for (const question of [
+    "гуф как дела",
+    "Гуфи?",
+    "гуф скажи по-русски",
+    "гуф https://example.com/translate что тут",
+    "гуф 100?",
+  ]) {
+    assert.equal(wantsOtherLanguage(question), false, question);
+  }
+});
+
+const drawingTool: QwenTool = {
+  type: "function",
+  function: { name: "draw_picture", description: "", parameters: {} },
+};
+
+function toolCall(argument: string, name = "draw_picture") {
+  return {
+    data: {
+      choices: [
+        {
+          message: {
+            content: "",
+            tool_calls: [{ function: { name, arguments: argument } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    },
+  };
+}
+
+test("a drawing request is returned and stays in the dialog as a tool call", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) =>
+    call === 1
+      ? toolCall('{"description":" рыжая\\n лиса ","caption":"Лови"}')
+      : reply("Ага."),
+  );
+  const dialogs = new QwenDialogs({ ...options, drawingTool });
+  const answer = await dialogs.ask(request(1, "нарисуй лису"));
+  assert.deepEqual(answer.drawing, {
+    description: "рыжая лиса",
+    caption: "Лови",
+    editPhoto: false,
+  });
+  answer.remember("Лови", { result: "нарисовано", picture: "data:fox" });
+  const next = await dialogs.ask(request(2, "спасибо"));
+  assert.equal(next.lastPicture, "data:fox");
+  assert.doesNotMatch(JSON.stringify(bodies[1]), /data:fox/);
+  assert.deepEqual(bodies[1].tools, bodies[0].tools);
+  const [call, result, caption] = bodies[1].messages.slice(2);
+  assert.equal(call.tool_calls?.[0].function.name, "draw_picture");
+  assert.deepEqual(
+    [result.role, result.tool_call_id, result.content],
+    ["tool", call.tool_calls?.[0].id, "нарисовано"],
+  );
+  assert.deepEqual(caption, { role: "assistant", content: "Лови" });
+});
+
+test("a broken or unwanted drawing request becomes a plain answer", async (t) => {
+  const good = '{"description":"лиса","caption":"а"}';
+  const cases = [
+    { call: toolCall("{broken"), mayUseTools: true },
+    { call: toolCall('{"caption":"без описания"}'), mayUseTools: true },
+    { call: toolCall(good, "other_tool"), mayUseTools: true },
+    { call: toolCall(good), mayUseTools: false },
+    { call: reply('<tool_call>{"name":"draw_picture"'), mayUseTools: true },
+  ];
+  for (const { call, mayUseTools } of cases) {
+    const { bodies, post } = mockServer(t, (body) =>
+      body.tool_choice === "none" ? reply("Просто ответ.") : call,
+    );
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask({ ...request(1, "ну"), mayUseTools });
+    assert.equal(answer.drawing, undefined);
+    assert.equal(answer.text, "Просто ответ.");
+    assert.equal(bodies.length, 2);
+    assert.match(bodies[1].grammar ?? "", /\[\^<]/);
+    post.mock.restore();
+  }
+});
+
+test("photos go before the text and are not checked for foreign words", async (t) => {
+  const { bodies } = mockServer(t, () => reply("Вывеска sale."));
+  const dialogs = new QwenDialogs(options);
+  const seen: (string | undefined)[] = [];
+  const withPhoto = (id: number, photos: QwenPhoto[]) => ({
+    ...request(id, "что тут?"),
+    buildTurn: async (_afterId: number, latestPhotoId?: string) => {
+      seen.push(latestPhotoId);
+      return { text: "вопрос", photos };
+    },
+  });
+  const answer = await dialogs.ask(
+    withPhoto(1, [
+      { id: "a", dataUrl: "data:a" },
+      { id: "b", dataUrl: "data:b" },
+    ]),
+  );
+  answer.remember("Вывеска sale.");
+  await dialogs.ask(withPhoto(2, []));
+  assert.equal(answer.photos, 2);
+  assert.deepEqual(bodies[0].messages[1].content, [
+    { type: "image_url", image_url: { url: "data:a" } },
+    { type: "image_url", image_url: { url: "data:b" } },
+    { type: "text", text: "вопрос" },
+  ]);
+  assert.deepEqual(seen, [undefined, "b"]);
+  assert.equal(bodies.length, 2);
+});
+
+test("a short reasoning gets its own token budget", async (t) => {
+  const { post } = mockServer(t, () => reply("Да."));
+  await new QwenDialogs({ ...options, think: true }).ask(request(1, "раз"));
+  const body = post.mock.calls[0].arguments[1] as unknown as {
+    max_tokens: number;
+    chat_template_kwargs: object;
+  };
+  assert.equal(body.max_tokens, 1000);
+  assert.deepEqual(body.chat_template_kwargs, {
+    enable_thinking: true,
+    reasoning_effort: "low",
+  });
+});
+
+const rejectedPhoto = (id: number) => ({
+  ...request(id, "что тут?"),
+  buildTurn: async (_after: number, _latest?: string, without?: boolean) => ({
+    text: without ? "без фото" : "с фото",
+    photos: without ? [] : [{ id: "a", dataUrl: "data:a" }],
+  }),
+});
+
+test("a rejected photo is dropped and the question is still answered", async (t) => {
+  const { bodies } = mockServer(t, (body) =>
+    JSON.stringify(body).includes("image_url") ? failure(400) : reply("Да."),
+  );
+  const dialogs = new QwenDialogs(options);
+  const first = await dialogs.ask(rejectedPhoto(1));
+  first.remember("Да.");
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].messages[1].content, "без фото");
+  await dialogs.ask(rejectedPhoto(2)); // с диалогом, без диалога, без фото
+  assert.equal(bodies.length, 5);
+});
+
+const linkTool: QwenTool = {
+  type: "function",
+  function: { name: "read_url", description: "", parameters: {} },
+};
+const url = "https://site.example/a";
+const linkCall = () =>
+  toolCall(JSON.stringify({ url: `${url}?oops` }), "read_url");
+const linkRequest = (id: number, known: string[][] = []) => ({
+  ...request(id, "что там?"),
+  readLink: async (_url: string, links: string[]) => {
+    known.push(links);
+    return { pageTurn: "текст страницы", opened: url, result: "прочитано" };
+  },
+});
+
+test("a page is answered apart from the dialog and its tool calls are ignored", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) => {
+    if (call === 1) {
+      return linkCall();
+    }
+    // Страница уговорила модель позвать инструмент
+    return call === 2
+      ? {
+          data: {
+            choices: [
+              {
+                message: {
+                  content: "Обзор machine learning.",
+                  tool_calls: linkCall().data.choices[0].message.tool_calls,
+                },
+              },
+            ],
+            usage: { total_tokens: MAX_DIALOG_TOKENS * 2 },
+          },
+        }
+      : reply("Ага.");
+  });
+  const known: string[][] = [];
+  const dialogs = new QwenDialogs({ ...options, linkTool });
+  const answer = await dialogs.ask({
+    ...linkRequest(1, known),
+    buildTurn: async () => ({ text: "секрет", photos: [], links: [url] }),
+  });
+  assert.equal(answer.text, "Обзор machine learning.");
+  assert.equal(answer.retried, false);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1].messages.slice(1), [
+    { role: "user", content: "текст страницы" },
+  ]);
+  answer.remember(answer.text);
+
+  // Большая страница не вытесняет диалог, а ссылка из него остаётся известной
+  await dialogs.ask(linkRequest(2, known));
+  const dialog = JSON.stringify(bodies[2].messages);
+  assert.match(dialog, /секрет/);
+  assert.match(dialog, /site\.example\/a\\"/);
+  assert.doesNotMatch(dialog, /oops|текст страницы/);
+  assert.deepEqual(known, [[url]]);
+});
+
+test("an unreadable page is admitted instead of an error", async (t) => {
+  for (const outcome of [failure(400), reply("")]) {
+    const { bodies, post } = mockServer(t, (_body, call) => {
+      if (call === 1) {
+        return linkCall();
+      }
+      return call === 2 ? outcome : reply("Не прочиталось.");
+    });
+    const dialogs = new QwenDialogs({ ...options, linkTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask(linkRequest(1));
+    assert.equal(answer.text, "Не прочиталось.");
+    assert.equal(bodies.length, 3);
+    assert.equal(bodies[2].messages.at(-1)?.role, "tool");
+    post.mock.restore();
+  }
+});
