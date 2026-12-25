@@ -9,6 +9,7 @@ const KINDS = {
   link: "Прочитал ссылку",
   draw: "Нарисовал",
   edit: "Исправил фото",
+  recap: "Пересказал чат",
   self: "Сам вставил слово",
 };
 const TASKS = {
@@ -17,6 +18,7 @@ const TASKS = {
   link: "Ссылка",
   draw: "Рисунок",
   edit: "Правка фото",
+  recap: "Пересказ",
   self: "Своя реплика",
 };
 const FAILS = {

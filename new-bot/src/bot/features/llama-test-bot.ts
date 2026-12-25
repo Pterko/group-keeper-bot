@@ -3,6 +3,7 @@ import axios from "axios";
 import { Bot } from "grammy";
 import type { mock } from "node:test";
 import type { Context } from "#root/bot/context.js";
+import { fakeFind } from "#root/bot/helpers/fake-collection.js";
 
 export function photoSizes(id: string) {
   return [
@@ -55,6 +56,9 @@ export async function createTestBot(
   const { llmRequestModel, llmTextModel } = await import(
     "#root/models/llmRecords.js"
   );
+  const { chatDigestModel } = await import("#root/models/chatDigest.js");
+  const digests: any[] = [];
+  t.mock.method(chatDigestModel, "find", fakeFind(digests) as any);
   const records: any[] = [];
   const texts: any[] = [];
   t.mock.method(llmRequestModel, "create", (async (document: any) => {
@@ -76,18 +80,25 @@ export async function createTestBot(
     stored.push(structuredClone(document));
   };
   t.mock.method(chatMessageModel, "create", save as any);
-  t.mock.method(chatMessageModel, "find", (({ chatId, $or }: any) => ({
-    sort: () => ({
-      limit: async (count: number) =>
-        stored
-          .filter(
-            ({ chatId: id, message }) =>
-              id === chatId && (message.text || ($or && message.photo)),
-          )
-          .reverse()
-          .slice(0, count),
-    }),
-  })) as any);
+  t.mock.method(chatMessageModel, "find", ((filter: any) => {
+    // Прошлую переписку ищут по времени, для диалога хватает порядка
+    if (filter.createdAt) {
+      return fakeFind(stored)(filter);
+    }
+    const { chatId, $or } = filter;
+    return {
+      sort: () => ({
+        limit: async (count: number) =>
+          stored
+            .filter(
+              ({ chatId: id, message }) =>
+                id === chatId && (message.text || ($or && message.photo)),
+            )
+            .reverse()
+            .slice(0, count),
+      }),
+    };
+  }) as any);
 
   t.mock.method(chatMessageModel, "exists", (async (filter: any) =>
     stored.some(
@@ -196,7 +207,7 @@ export async function createTestBot(
       ...(text === undefined ? {} : { text }),
       ...extra,
     };
-    await save({ chatId: 7, userId: 50, message });
+    await save({ chatId: message.chat.id, userId: message.from.id, message });
     await bot.handleUpdate({ update_id: nextId, message } as any);
   };
   // Ответ идёт через очередь, ждём, пока он появится в чате и в базе
@@ -222,6 +233,7 @@ export async function createTestBot(
     actions,
     logs,
     stored,
+    digests,
     records,
     texts,
   };

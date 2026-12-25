@@ -55,6 +55,30 @@ test("the heartbeat reports a model that stays silent, not a single miss", async
   assert.equal(states[0].oldestAskedAt, 5);
 });
 
+test("the owner hears about a long failure once, and about its end", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
+  t.mock.method(botStartModel, "create", (async () => {}) as any);
+  t.mock.method(botStateModel, "updateOne", (async () => {}) as any);
+  // По одной проверке раз в 30 секунд: короткий обрыв, долгий сбой, миг жизни, конец
+  const checks = [..."+--+-------+-++-----+"].map((mark) => mark === "+");
+  const events: [boolean, number][] = [];
+  startHeartbeat(
+    async () => checks.shift() ?? true,
+    () => ({ unanswered: 0 }),
+    (isDown, since) => events.push([isDown, (since - 1_000_000) / 30_000]),
+  );
+  for (let index = 0; index < 22; index += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise(setImmediate);
+    t.mock.timers.tick(30_000);
+  }
+  // Новый сбой начался меньше чем через 10 минут, о нём молчим
+  assert.deepEqual(events, [
+    [true, 4],
+    [false, 4],
+  ]);
+});
+
 test("the bot keeps trying until the database stops deleting texts", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const codes = [undefined, 13, 27];

@@ -80,12 +80,41 @@ export function formatTime(when: Date, timeZone: string): string {
   }).format(when);
 }
 
-const MAX_REPLIED_LENGTH = 1500;
+// Просьба забыть разговор. Старше неё бот в новый диалог ничего не берёт
+export const FORGET_COMMAND = /^\/clear_chat_context(?:@\w+)?(?:\s|$)/;
 
-function cut(text: string): string {
-  return text.length > MAX_REPLIED_LENGTH
-    ? `${text.slice(0, MAX_REPLIED_LENGTH).replace(/[\uD800-\uDBFF]$/, "")}…`
+const MAX_REPLIED_LENGTH = 1500;
+const MAX_LINE_LENGTH = 500;
+
+function cut(text: string, maxLength = MAX_REPLIED_LENGTH): string {
+  return text.length > maxLength
+    ? `${text.slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "")}…`
     : text;
+}
+
+export type ChatDocument = {
+  createdAt?: Date;
+  message: {
+    message_id?: number;
+    text?: string;
+    caption?: string;
+    photo?: unknown[];
+    from?: { first_name?: string; last_name?: string };
+  };
+};
+
+// Сообщение одной короткой строкой: для конспектов и пересказа
+export function shortLine(
+  { createdAt, message }: ChatDocument,
+  timeZone: string,
+): string {
+  const { from, photo } = message;
+  const name = [from?.first_name, from?.last_name].filter(Boolean).join(" ");
+  const text = [photo ? "[фото]" : "", message.text ?? message.caption ?? ""]
+    .filter(Boolean)
+    .join(" ");
+  const time = createdAt ? `[${formatTime(createdAt, timeZone)}] ` : "";
+  return `${time}${escapeLine(name) || "Аноним"}: ${escapeLine(cut(text, MAX_LINE_LENGTH))}`;
 }
 
 const CONTENT_NAMES = {

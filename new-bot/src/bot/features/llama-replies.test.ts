@@ -172,11 +172,6 @@ test("a long talk before the question reaches the model", async (t) => {
       message: { message_id: i, text: `реплика ${i}.`, date: DATE },
     });
   }
-  bot.stored.push({
-    chatId: 70,
-    userId: 50,
-    message: { message_id: 161, text: "гуф ну?" },
-  });
   await bot.say("Боря", "гуф ну?", { chat, message_id: 161 });
   await bot.settled(1);
   const asked = lastText(bot.requests[0]);

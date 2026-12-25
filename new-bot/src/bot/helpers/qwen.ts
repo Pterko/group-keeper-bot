@@ -42,6 +42,17 @@ export type QwenLinkResult = {
   result: string; // что останется в диалоге вместо страницы
 };
 
+// За какой срок модель просит переписку
+export type QwenChatWish = { period: string; hours?: number; topic?: string };
+
+// Что модель хочет прочитать и чем это откроет
+type Reading = {
+  tool?: QwenTool;
+  parameters: object;
+  result: QwenLinkResult;
+  isLong: boolean;
+};
+
 type QwenResponse = {
   model?: string;
   choices?: {
@@ -64,11 +75,13 @@ export type QwenOptions = {
   // Начало разговора: характер бота и примеры. Не меняется, поэтому модель держит его в кеше.
   opening: QwenMessage[];
   // Обрезает ответ до того вида, в котором он уйдёт в чат
-  trim: (answer: string, finishReason?: string) => string;
+  trim: (answer: string, finishReason?: string, isLong?: boolean) => string;
   // Инструмент рисования. Без него модель только разговаривает
   drawingTool?: QwenTool;
   // Инструмент чтения ссылок. Без него модель их не открывает
   linkTool?: QwenTool;
+  // Инструмент чтения прошлой переписки. Без него модель её не пересказывает
+  chatTool?: QwenTool;
   // Короткое рассуждение перед ответом: точнее выбирает инструмент, но может быть медленнее
   think?: boolean;
   // Сколько миллисекунд занял один запрос к модели, даже неудачный
@@ -84,6 +97,10 @@ export type QwenRequest = {
   mayUseTools: boolean;
   // Открывает ссылку, о которой попросила модель. known: ссылки, которые люди прислали в чат
   readLink?: (url: string, known: string[]) => Promise<QwenLinkResult>;
+  // Читает прошлую переписку, о которой попросила модель
+  readChat?: (wish: QwenChatWish) => Promise<QwenLinkResult>;
+  // Что бот помнит о чате: с этого начинается новый или обрезанный диалог
+  loadNotes?: () => Promise<string>;
   // Реплика для модели: сообщения чата после afterId и сам вопрос. 0 значит «диалога ещё нет».
   // latestPhotoId: последнее фото, которое модель уже видит в диалоге, второй раз не нужно
   buildTurn: (
@@ -135,6 +152,8 @@ type Dialog = {
   lastPicture?: string; // последнее фото или рисунок бота: его и правим
   lastMessageId: number;
   usedAt: number;
+  needsNotes?: boolean; // начало забыто, в новое нужно вписать, что было раньше
+  clearedAt?: number; // сообщение, которым попросили забыть разговор
   anyLanguage: boolean; // последний вопрос допускал другой язык
 };
 
@@ -146,6 +165,8 @@ const MAX_DIALOGS = 200;
 const MAX_ANSWER_TOKENS = 400;
 const MAX_DRAWING_TOKENS = 700; // описание картинки длиннее обычного ответа
 const MAX_THINKING_TOKENS = 600;
+const MAX_LONG_ANSWER_TOKENS = 700;
+const MAX_DIGEST_TOKENS = 350;
 const MAX_DESCRIPTION_LENGTH = 1500;
 
 // Только кириллица, цифры, знаки и эмодзи
@@ -228,6 +249,40 @@ function parseLink(
   }
 }
 
+function parseChatWish(
+  calls: Partial<QwenToolCall>[] | undefined,
+  tool?: QwenTool,
+): QwenChatWish | undefined {
+  const call = calls?.find(
+    (candidate) => candidate.function?.name === tool?.function.name,
+  );
+  if (!tool || !call?.function) {
+    return undefined;
+  }
+  try {
+    const {
+      period,
+      hours,
+      topic: wanted,
+    } = JSON.parse(call.function.arguments);
+    const topic =
+      typeof wanted === "string" && wanted.trim()
+        ? { topic: wanted.trim().slice(0, 200) }
+        : {};
+    const count = Number(hours);
+    if (period === "hours" && count > 0) {
+      return { period, hours: count, ...topic };
+    }
+    // Срок не назван или назван непонятно: рассказываем про сегодня
+    return {
+      period: ["yesterday", "missed"].includes(period) ? period : "today",
+      ...topic,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 // В диалоге остаётся только то, что разрешено инструментом: модель повторяет свои вызовы
 function toPictureFormat(value: unknown): string {
   const format = String(value).trim().toLowerCase();
@@ -274,6 +329,58 @@ function isRejected(error: unknown): boolean {
     axios.isAxiosError(error) &&
     [400, 413].includes(error.response?.status ?? 0)
   );
+}
+
+async function postToQwen(
+  { url, key }: { url: string; key: string },
+  body: object,
+  signal?: AbortSignal,
+): Promise<QwenResponse> {
+  const { data } = await axios.post<QwenResponse>(
+    new URL("/v1/chat/completions", url).href,
+    body,
+    {
+      headers: { Authorization: `Bearer ${key}` },
+      timeout: 180_000,
+      maxRedirects: 0, // ключ не должен уйти на другой адрес
+      maxContentLength: 1024 * 1024,
+      signal,
+    },
+  );
+  return data;
+}
+
+// Конспект переписки: отдельный запрос без характера, диалога и инструментов
+export async function digestWithQwen(
+  server: { url: string; key: string },
+  prompt: string,
+  text: string,
+  signal: AbortSignal,
+): Promise<{ text: string; finishReason?: string }> {
+  const data = await postToQwen(
+    server,
+    {
+      messages: [
+        { role: "system", content: prompt },
+        { role: "user", content: `<chat_history>\n${text}\n</chat_history>` },
+      ],
+      stream: false,
+      cache_prompt: true,
+      max_tokens: MAX_DIGEST_TOKENS,
+      temperature: 0.3,
+      top_k: 20,
+      top_p: 0.85,
+      min_p: 0.01,
+      repeat_penalty: 1.05,
+      chat_template_kwargs: { enable_thinking: false },
+    },
+    signal,
+  );
+  const [choice] = data.choices ?? [];
+  return {
+    text: (choice?.message?.content ?? "").trim(),
+    finishReason: choice?.finish_reason,
+  };
 }
 
 export class QwenDialogs {
@@ -358,12 +465,25 @@ export class QwenDialogs {
     dialog?: Dialog,
     withoutPhotos = false,
   ) {
-    const exchanges = dialog?.exchanges ?? [];
     const turn = await request.buildTurn(
       dialog?.lastMessageId ?? 0,
-      exchanges.flatMap(({ photoIds }) => photoIds).pop(),
+      dialog?.exchanges.flatMap(({ photoIds }) => photoIds).pop(),
       withoutPhotos,
     );
+    const exchanges = [...(dialog?.exchanges ?? [])];
+    const notes =
+      !dialog || dialog.needsNotes ? await request.loadNotes?.() : undefined;
+    if (notes) {
+      // Обычный обмен репликами: устареет и отбросится вместе со старой половиной
+      exchanges.unshift({
+        messages: [
+          { role: "user", content: notes },
+          { role: "assistant", content: "Помню." },
+        ],
+        photoIds: [],
+        links: [],
+      });
+    }
     const message: QwenMessage = {
       role: "user",
       content:
@@ -378,6 +498,17 @@ export class QwenDialogs {
           : turn.text,
     };
     return { ...turn, message, exchanges };
+  }
+
+  // Забыть разговор: дальше бот видит только то, что написано после этой просьбы
+  forget(chatId: number, messageId: number): void {
+    this.dialogs.set(chatId, {
+      exchanges: [],
+      lastMessageId: messageId,
+      usedAt: this.now(),
+      anyLanguage: false,
+      clearedAt: messageId,
+    });
   }
 
   private recall(chatId: number): Dialog | undefined {
@@ -404,7 +535,7 @@ export class QwenDialogs {
     const turns = [...exchanges.flatMap(({ messages }) => messages), question];
 
     let response = await this.generate(turns);
-    const wantsTool = response.drawing ?? response.link;
+    const wantsTool = response.drawing ?? response.link ?? response.chat;
     if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
       response = await this.generate(turns, { textOnly: true });
@@ -414,11 +545,16 @@ export class QwenDialogs {
     let byPage = false;
     let dialogTokens = response.data.usage?.total_tokens ?? 0;
     let toolMessages: QwenMessage[] = [];
-    if (response.link) {
-      const read = await this.answerByLink(request, response.link, turns, [
-        ...exchanges.flatMap((exchange) => exchange.links),
-        ...links,
-      ]);
+    const isLong = Boolean(response.chat);
+    if (response.link ?? response.chat) {
+      const read = await this.answerByReading(
+        request.messageId,
+        await this.read(request, response, [
+          ...exchanges.flatMap((exchange) => exchange.links),
+          ...links,
+        ]),
+        turns,
+      );
       ({ response, asked, toolMessages } = read);
       byPage = asked.length === 1 && asked !== turns;
       // Сама страница в диалог не попадает, поэтому её токены не считаем
@@ -446,6 +582,7 @@ export class QwenDialogs {
       const second = await this.generate(asked, {
         textOnly: true,
         grammar: RUSSIAN_ONLY_GRAMMAR,
+        isLong,
       }).catch(() => {});
       if (second?.text) {
         response = second;
@@ -475,6 +612,7 @@ export class QwenDialogs {
       remember: (sentText, drawn) =>
         this.remember(
           request,
+          dialog?.clearedAt,
           [
             ...exchanges,
             {
@@ -512,32 +650,46 @@ export class QwenDialogs {
     };
   }
 
-  // Страницу модель читает отдельным запросом: без истории чата и без права звать
-  // инструменты. Спрятанной на странице команде нечего унести и нечем.
-  private async answerByLink(
+  private async read(
     request: QwenRequest,
-    url: string,
-    turns: QwenMessage[],
+    { link, chat }: { link?: string; chat?: QwenChatWish },
     known: string[],
-  ) {
-    const { pageTurn, opened, result } = (await request.readLink?.(
-      url,
-      known,
-    )) ?? {
-      result: "Не открыто.",
+  ): Promise<Reading> {
+    const nothing: QwenLinkResult = { result: "Не открыто." };
+    if (link) {
+      const result = (await request.readLink?.(link, known)) ?? nothing;
+      return {
+        tool: this.options.linkTool,
+        parameters: { url: result.opened ?? link },
+        result,
+        isLong: false,
+      };
+    }
+    return {
+      tool: this.options.chatTool,
+      parameters: chat ?? {},
+      result: (chat && (await request.readChat?.(chat))) ?? nothing,
+      isLong: true,
     };
+  }
+
+  // Страницу или прошлую переписку модель читает отдельным запросом: без диалога и без
+  // права звать инструменты. Спрятанной там команде нечего унести и нечем.
+  private async answerByReading(
+    messageId: number,
+    { tool, parameters, result: { pageTurn, result }, isLong }: Reading,
+    turns: QwenMessage[],
+  ) {
     const describe = (outcome: string) =>
-      QwenDialogs.toolMessages(
-        request.messageId,
-        this.options.linkTool,
-        { url: opened ?? url },
-        outcome,
-      );
+      QwenDialogs.toolMessages(messageId, tool, parameters, outcome);
     let outcome = result;
     if (pageTurn) {
       const asked: QwenMessage[] = [{ role: "user", content: pageTurn }];
       try {
-        const response = await this.generate(asked, { textOnly: true });
+        const response = await this.generate(asked, {
+          textOnly: true,
+          isLong,
+        });
         if (response.text) {
           return { response, asked, toolMessages: describe(result) };
         }
@@ -546,7 +698,7 @@ export class QwenDialogs {
         if (!isRejected(error)) {
           throw error;
         }
-        outcome = "Не прочитано: страница слишком большая. Так и скажи.";
+        outcome = "Не прочитано: текста слишком много. Так и скажи.";
       }
     }
     const toolMessages = describe(outcome);
@@ -589,84 +741,85 @@ export class QwenDialogs {
       textOnly = false,
       grammar,
       temperature = 0.45,
-    }: { textOnly?: boolean; grammar?: string; temperature?: number } = {},
+      isLong = false,
+    }: {
+      textOnly?: boolean;
+      grammar?: string;
+      temperature?: number;
+      isLong?: boolean;
+    } = {},
   ): Promise<{
     text: string;
     drawing?: QwenDrawing;
     link?: string;
+    chat?: QwenChatWish;
     data: QwenResponse;
   }> {
-    const { drawingTool, linkTool } = this.options;
-    const tools = [drawingTool, linkTool].filter(Boolean);
+    const { drawingTool, linkTool, chatTool } = this.options;
+    const tools = [drawingTool, linkTool, chatTool].filter(Boolean);
     const think = Boolean(this.options.think) && !textOnly;
+    const answerTokens = isLong ? MAX_LONG_ANSWER_TOKENS : MAX_ANSWER_TOKENS;
     const startedAt = Date.now();
-    const { data } = await axios
-      .post<QwenResponse>(
-        new URL("/v1/chat/completions", this.options.url).href,
-        {
-          messages: [...this.options.opening, ...turns],
-          stream: false,
-          cache_prompt: true,
-          max_tokens:
-            (drawingTool && !textOnly
-              ? MAX_DRAWING_TOKENS
-              : MAX_ANSWER_TOKENS) + (think ? MAX_THINKING_TOKENS : 0),
-          temperature,
-          top_k: 20,
-          top_p: 0.85,
-          min_p: 0.01,
-          repeat_penalty: 1.05,
-          chat_template_kwargs: think
-            ? { enable_thinking: true, reasoning_effort: "low" }
-            : { enable_thinking: false },
-          // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
-          // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
-          ...(tools.length > 0
-            ? {
-                tools,
-                tool_choice: textOnly ? "none" : "auto",
-                parallel_tool_calls: false,
-              }
-            : {}),
-          ...(textOnly ? { grammar: grammar ?? NO_TOOL_CALL_GRAMMAR } : {}),
-        },
-        {
-          headers: { Authorization: `Bearer ${this.options.key}` },
-          timeout: 180_000,
-          maxRedirects: 0, // ключ не должен уйти на другой адрес
-          maxContentLength: 1024 * 1024,
-        },
-      )
-      .finally(() => this.options.onModelTime?.(Date.now() - startedAt));
+    const data = await postToQwen(this.options, {
+      messages: [...this.options.opening, ...turns],
+      stream: false,
+      cache_prompt: true,
+      max_tokens:
+        (drawingTool && !textOnly ? MAX_DRAWING_TOKENS : answerTokens) +
+        (think ? MAX_THINKING_TOKENS : 0),
+      temperature,
+      top_k: 20,
+      top_p: 0.85,
+      min_p: 0.01,
+      repeat_penalty: 1.05,
+      chat_template_kwargs: think
+        ? { enable_thinking: true, reasoning_effort: "low" }
+        : { enable_thinking: false },
+      // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
+      // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
+      ...(tools.length > 0
+        ? {
+            tools,
+            tool_choice: textOnly ? "none" : "auto",
+            parallel_tool_calls: false,
+          }
+        : {}),
+      ...(textOnly ? { grammar: grammar ?? NO_TOOL_CALL_GRAMMAR } : {}),
+    }).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
     const [choice] = data.choices ?? [];
     const content = choice?.message?.content ?? "";
     return {
       // Недописанный вызов инструмента приходит обычным текстом, в чате ему не место
       text: content.includes("<tool_call")
         ? ""
-        : this.options.trim(content, choice?.finish_reason),
+        : this.options.trim(content, choice?.finish_reason, isLong),
       drawing: textOnly
         ? undefined
         : parseDrawing(choice?.message?.tool_calls, drawingTool),
       link: textOnly
         ? undefined
         : parseLink(choice?.message?.tool_calls, linkTool),
+      chat: textOnly
+        ? undefined
+        : parseChatWish(choice?.message?.tool_calls, chatTool),
       data,
     };
   }
 
   private remember(
     { chatId, messageId }: QwenRequest,
+    clearedAt: number | undefined,
     exchanges: Exchange[],
     tokens: number,
     anyLanguage: boolean,
     lastPicture?: string,
   ): boolean {
+    const current = this.dialogs.get(chatId);
+    if (current?.clearedAt && current.clearedAt !== clearedAt) {
+      return false; // пока отвечали, попросили забыть
+    }
     // Два вопроса подряд могут встать в очередь не по порядку, назад не возвращаемся
-    const lastMessageId = Math.max(
-      messageId,
-      this.dialogs.get(chatId)?.lastMessageId ?? 0,
-    );
+    const lastMessageId = Math.max(messageId, current?.lastMessageId ?? 0);
     // Предел перейдён: оставляем вторую половину, а последний обмен всегда,
     // иначе вопрос с несколькими фото забылся бы сразу после ответа
     const kept =
@@ -683,6 +836,8 @@ export class QwenDialogs {
       lastMessageId,
       usedAt: this.now(),
       anyLanguage,
+      needsNotes: kept.length < exchanges.length,
+      clearedAt: current?.clearedAt,
     });
     if (this.dialogs.size > MAX_DIALOGS) {
       const [oldest] = this.dialogs.keys();

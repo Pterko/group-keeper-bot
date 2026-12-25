@@ -54,7 +54,7 @@ export type LlmRecord = {
   finishedAt: number;
   modelMs: number;
   // silent: ответили на сообщение бота, но ответа не ждут, и он промолчал
-  kind: "text" | "photo" | "link" | "draw" | "edit" | "silent";
+  kind: "text" | "photo" | "link" | "draw" | "edit" | "recap" | "silent";
   fail?: FailReason;
   drawProblem?: string;
   linkProblem?: string;
@@ -112,6 +112,9 @@ export async function stopDeletingTexts(): Promise<void> {
 }
 
 const HEARTBEAT_MS = 30_000;
+// О коротких обрывах связи не сообщаем, и о новом сбое не чаще раза в 10 минут
+const ALERT_AFTER_MS = 2 * 60_000;
+const ALERT_GAP_MS = 10 * 60_000;
 
 export type BotLoad = { unanswered: number; oldestAskedAt?: number };
 
@@ -119,19 +122,40 @@ export type BotLoad = { unanswered: number; oldestAskedAt?: number };
 export function startHeartbeat(
   isModelAlive: () => Promise<boolean>,
   load: () => BotLoad,
+  // Модель упала (down) или поднялась. since: с какого времени она не отвечала
+  onModelChange: (isDown: boolean, since: number) => void = () => {},
 ): void {
   const startedAt = Date.now();
   const version = process.env.APP_VERSION || "local";
   let firstFailAt: number | undefined;
   let failures = 0;
+  let alertedSince: number | undefined;
+  let alertedAt = Number.NEGATIVE_INFINITY;
+  let successes = 0;
 
   const beat = async () => {
     if (await isModelAlive()) {
       firstFailAt = undefined;
       failures = 0;
+      successes += 1;
+      // Один удачный ответ ещё не значит, что всё наладилось
+      if (alertedSince !== undefined && successes > 1) {
+        onModelChange(false, alertedSince);
+        alertedSince = undefined;
+      }
     } else {
       firstFailAt ??= Date.now();
       failures += 1;
+      successes = 0;
+      if (
+        alertedSince === undefined &&
+        Date.now() - firstFailAt >= ALERT_AFTER_MS &&
+        Date.now() - alertedAt >= ALERT_GAP_MS
+      ) {
+        alertedSince = firstFailAt;
+        alertedAt = Date.now();
+        onModelChange(true, firstFailAt);
+      }
     }
     const { unanswered, oldestAskedAt } = load();
     // null, а не undefined: иначе в базе осталось бы прежнее значение

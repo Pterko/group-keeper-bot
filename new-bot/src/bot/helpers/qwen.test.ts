@@ -262,6 +262,29 @@ test("questions queued out of order do not move the dialog back", async (t) => {
   assert.deepEqual(next.after, [105]);
 });
 
+test("an answer in flight does not bring a forgotten dialog back", async (t) => {
+  mockServer(t, () => reply("Да."));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(100, "старое"), "Да.");
+  // Обработчики работают одновременно: поздний вопрос мог начаться до просьбы забыть
+  for (const [asked, cleared] of [
+    [105, 106],
+    [111, 110],
+  ]) {
+    const { remember } = await dialogs.ask(request(asked, "в пути"));
+    dialogs.forget(1, cleared);
+    remember("Да.");
+    const next = request(120, "новое");
+    await dialogs.ask(next);
+    assert.deepEqual(next.after, [cleared]);
+  }
+  // После просьбы диалог снова копится
+  await askAndSend(dialogs, request(130, "ещё"), "Да.");
+  const next = request(140, "и ещё");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [130]);
+});
+
 test("findForeignWords", () => {
   const cases: [string, string, string[]][] = [
     ["Обычный ответ, 100% ёж!", "", []],
