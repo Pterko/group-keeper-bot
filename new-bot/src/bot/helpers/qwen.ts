@@ -166,7 +166,7 @@ const MAX_ANSWER_TOKENS = 400;
 const MAX_DRAWING_TOKENS = 700; // описание картинки длиннее обычного ответа
 const MAX_THINKING_TOKENS = 600;
 const MAX_LONG_ANSWER_TOKENS = 700;
-const MAX_DIGEST_TOKENS = 350;
+const MAX_DIGEST_TOKENS = 400;
 const MAX_DESCRIPTION_LENGTH = 1500;
 
 // Только кириллица, цифры, знаки и эмодзи
