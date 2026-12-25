@@ -10,11 +10,13 @@ import axios from 'axios';
 import { addReplyParam } from "@roziscoding/grammy-autoquote";
 import { getVkVideoInfo, downloadVideo } from "../helpers/yt-dlp.js";
 import downloadFile from '../helpers/download-file.js';
+import { getVideoUploadOptions } from '../helpers/video-upload-options.js';
 import { createLoadVidApiClient, LoadVidApiUnsupportedUrlError } from '../helpers/loadvidapi.js';
 import { config } from '#root/config.js';
 import { logger } from '#root/logger.js';
 import { randomUUID } from 'node:crypto';
 import { toError } from '../utils/error-prettier.js';
+import chooseValidPath from '../utils/choose-valid-path.js';
 
 
 // --- Placeholder constants (customize these as needed) ---
@@ -38,6 +40,12 @@ const loadVidApi = config.LOADVIDAPI_TOKEN
       logger,
     })
   : null;
+
+const videoTools = {
+  ffmpegPath: chooseValidPath(["/usr/bin/ffmpeg", config.FFMPEG_PATH]),
+  ffprobePath: chooseValidPath(["/usr/bin/ffprobe", config.FFPROBE_PATH]),
+  logger,
+};
 
 const composer = new Composer<Context>();
 const feature = composer;
@@ -391,7 +399,8 @@ feature.on(
       }
 
       try {
-        const { success, videoFileUrl, videoFilePath, service: resultService, customBackend } = await processVideoUrl(url.text, ctx);
+        const { success, videoFileUrl, videoFilePath: resultFilePath, service: resultService, customBackend } = await processVideoUrl(url.text, ctx);
+        let videoFilePath = resultFilePath;
 
         if (!success) {
           continue;
@@ -402,20 +411,23 @@ feature.on(
 
         const caption = generateVideoCaption(url.text, resultService, customBackend);
 
+        newrelic.incrementMetric("features/download-video/requests", 1);
         if (videoFileUrl) {
-          newrelic.incrementMetric("features/download-video/requests", 1);
           try {
             await ctx.replyWithVideo(videoFileUrl, { caption, parse_mode: "HTML" });
           } catch (error) {
             ctx.logger.error({ msg: "Error sending video", error });
-            await ctx.replyWithVideo(new InputFile(new URL(videoFileUrl)), { caption, parse_mode: "HTML" });
-            newrelic.incrementMetric("features/download-video/responses", 1);
+            // Telegram could not take the URL (files over 20 MB, for example): upload the file below
+            videoFilePath = await downloadFile(videoFileUrl);
           }
         }
         if (videoFilePath) {
-          newrelic.incrementMetric("features/download-video/requests", 1);
-          await ctx.replyWithVideo(new InputFile(videoFilePath), { caption, parse_mode: "HTML" });
-          await fs.unlink(videoFilePath);
+          try {
+            const uploadOptions = await getVideoUploadOptions(videoFilePath, videoTools);
+            await ctx.replyWithVideo(new InputFile(videoFilePath), { ...uploadOptions, caption, parse_mode: "HTML" });
+          } finally {
+            await fs.rm(videoFilePath, { force: true });
+          }
           newrelic.incrementMetric("features/download-video/responses", 1);
         }
       } catch (error) {
@@ -615,7 +627,8 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
 
     // Upload the video to the media storage chat to get a Telegram file_id
     ctx.logger.debug(`Uploading video from ${localFilePath} to media storage chat ${config.MEDIA_STORAGE_GROUP_ID}`);
-    const sentMsg = await ctx.api.sendVideo(config.MEDIA_STORAGE_GROUP_ID, new InputFile(localFilePath));
+    const uploadOptions = await getVideoUploadOptions(localFilePath, videoTools);
+    const sentMsg = await ctx.api.sendVideo(config.MEDIA_STORAGE_GROUP_ID, new InputFile(localFilePath), uploadOptions);
     if (!sentMsg.video || !sentMsg.video.file_id) {
       ctx.logger.error("Failed to obtain file_id from uploaded video.");
       newrelic.noticeError(new Error("Failed to obtain file_id from uploaded video."), {ctx: JSON.stringify(ctx)});
