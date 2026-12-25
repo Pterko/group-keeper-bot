@@ -1,11 +1,5 @@
-import path from "node:path";
-import os from "node:os";
-import fs from "node:fs";
-import fsPromises from "node:fs/promises";
-import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import axios from "axios";
-import { v4 as uuidv4 } from "uuid";
 
 export type LoadVidApiJobStatus = "PENDING" | "ACTIVE" | "COMPLETED" | "FAILED";
 
@@ -61,8 +55,6 @@ export interface LoadVidApiClientOptions {
   requestTimeoutMs?: number;
   pollIntervalMs?: number;
   jobTimeoutMs?: number;
-  downloadTimeoutMs?: number;
-  tmpDirPath?: string;
 }
 
 export function createLoadVidApiClient(options: LoadVidApiClientOptions) {
@@ -73,8 +65,6 @@ export function createLoadVidApiClient(options: LoadVidApiClientOptions) {
     requestTimeoutMs = 10_000,
     pollIntervalMs = 2_500,
     jobTimeoutMs = 120_000,
-    downloadTimeoutMs = 120_000,
-    tmpDirPath = path.join(os.tmpdir(), "loadvidapi-temp"),
   } = options;
 
   const api = axios.create({
@@ -142,45 +132,17 @@ export function createLoadVidApiClient(options: LoadVidApiClientOptions) {
     }
   }
 
-  // resultUrl is an external direct link, so no Authorization header here
-  async function download(resultUrl: string): Promise<string> {
-    await fsPromises.mkdir(tmpDirPath, { recursive: true });
-    const filePath = path.join(tmpDirPath, `${Date.now()}-${uuidv4()}.mp4`);
-
-    const response = await axios.get(resultUrl, {
-      responseType: "stream",
-      timeout: requestTimeoutMs,
-      validateStatus: null,
-    });
-    if (response.status < 200 || response.status >= 300) {
-      response.data.destroy();
-      throw new LoadVidApiError(`loadvidapi result file download failed with HTTP ${response.status}`);
-    }
-
-    try {
-      await pipeline(response.data, fs.createWriteStream(filePath), {
-        signal: AbortSignal.timeout(downloadTimeoutMs),
-      });
-    } catch (error) {
-      await fsPromises.unlink(filePath).catch(() => {});
-      throw error;
-    }
-    return filePath;
-  }
-
-  // Result links can be short-lived, so the file is downloaded
-  // immediately after the job completes — never store resultUrl for later
-  async function resolveAndDownload(videoUrl: string): Promise<{ job: LoadVidApiJob; filePath: string }> {
+  // Result links can be short-lived: use the link right away, never store it
+  async function resolve(videoUrl: string): Promise<{ job: LoadVidApiJob; resultUrl: string }> {
     const created = await createJob(videoUrl);
     const job = await waitForResult(created.jobId);
     if (!job.resultUrl) {
       throw new LoadVidApiError(`loadvidapi job ${job.jobId} completed without resultUrl`);
     }
-    const filePath = await download(job.resultUrl);
-    return { job, filePath };
+    return { job, resultUrl: job.resultUrl };
   }
 
-  return { createJob, waitForResult, download, resolveAndDownload };
+  return { createJob, waitForResult, resolve };
 }
 
 export type LoadVidApiClient = ReturnType<typeof createLoadVidApiClient>;

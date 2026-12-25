@@ -128,7 +128,7 @@ function generateVideoCaption(sourceUrl: string, service?: SupportedVideoService
   return caption;
 }
 
-// Tries the loadvidapi resolver. Returns a local file path on success,
+// Tries the loadvidapi resolver. Returns a direct link to the video on success,
 // undefined when loadvidapi is disabled or failed — the caller then
 // falls back to the legacy download chain
 async function tryLoadVidApi(url: string, ctx: Context): Promise<string | undefined> {
@@ -136,9 +136,9 @@ async function tryLoadVidApi(url: string, ctx: Context): Promise<string | undefi
     return undefined;
   }
   try {
-    const { filePath, job } = await loadVidApi.resolveAndDownload(url);
+    const { resultUrl, job } = await loadVidApi.resolve(url);
     ctx.logger.debug(`loadvidapi resolved ${url} (job ${job.jobId}, service ${job.detectedService})`);
-    return filePath;
+    return resultUrl;
   } catch (error) {
     if (error instanceof LoadVidApiUnsupportedUrlError) {
       ctx.logger.warn(`loadvidapi does not support URL ${url}, falling back`);
@@ -150,8 +150,40 @@ async function tryLoadVidApi(url: string, ctx: Context): Promise<string | undefi
   }
 }
 
-async function processVideoUrl(url: string, ctx: Context, isVideoRequired: boolean = true):
-Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, service?: SupportedVideoService, customBackend?: 'proxy' | 'FSA' | 'lvapi' }> {
+interface VideoResult {
+  success: boolean;
+  videoFileUrl?: string;
+  videoFilePath?: string;
+  service?: SupportedVideoService;
+  customBackend?: 'proxy' | 'FSA' | 'lvapi';
+}
+
+// Telegram did not take the link, so the file has to be uploaded. If the
+// loadvidapi link does not open here either, the legacy chain gets its chance
+async function downloadResult(sourceUrl: string, result: VideoResult, ctx: Context): Promise<VideoResult & { videoFilePath: string }> {
+  if (result.videoFilePath) {
+    return { ...result, videoFilePath: result.videoFilePath };
+  }
+  if (!result.videoFileUrl) {
+    throw new Error(`No video to download for ${sourceUrl}`);
+  }
+  try {
+    return { ...result, videoFilePath: await downloadFile(result.videoFileUrl) };
+  } catch (error) {
+    if (result.customBackend !== 'lvapi') {
+      throw error;
+    }
+    ctx.logger.warn(`loadvidapi file for ${sourceUrl} could not be downloaded, falling back to legacy downloaders: ${error}`);
+    newrelic.incrementMetric("features/download-video/loadvidapi-fallback", 1);
+    const legacyResult = await processVideoUrl(sourceUrl, ctx, true, false);
+    if (!legacyResult.success) {
+      throw error;
+    }
+    return await downloadResult(sourceUrl, legacyResult, ctx);
+  }
+}
+
+async function processVideoUrl(url: string, ctx: Context, isVideoRequired: boolean = true, useLoadVidApi: boolean = true): Promise<VideoResult> {
   let parsedUrl;
   let service: SupportedVideoService = 'other';
   let customBackend: 'proxy' | 'FSA' | 'lvapi' | undefined = undefined;
@@ -192,14 +224,14 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
     }
     if (isVideoRequired){
       // Top-priority attempt: internal loadvidapi resolver
-      videoFilePath = await tryLoadVidApi(url, ctx);
-      if (videoFilePath) {
+      videoFileUrl = useLoadVidApi ? await tryLoadVidApi(url, ctx) : undefined;
+      if (videoFileUrl) {
         service = 'ig';
         customBackend = 'lvapi';
       }
     }
     // Legacy chain: Cobalt direct → Cobalt proxy → FastSaverAPI
-    if (isVideoRequired && !videoFilePath){
+    if (isVideoRequired && !videoFileUrl){
       // First attempt without proxy
       const directResult = await fetchInstagramVideoUrl(url, false);
       if (directResult.success) {
@@ -256,12 +288,12 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
     }
     if (isVideoRequired){
       // Top-priority attempt: internal loadvidapi resolver
-      videoFilePath = await tryLoadVidApi(url, ctx);
-      if (videoFilePath) {
+      videoFileUrl = useLoadVidApi ? await tryLoadVidApi(url, ctx) : undefined;
+      if (videoFileUrl) {
         customBackend = 'lvapi';
       }
 
-      if (!videoFilePath) {
+      if (!videoFileUrl) {
         // Legacy chain: try Cobalt without proxy first
         const cobaltToolsResult = await fetchYoutubeVideoUrl(url, false);
         videoFileUrl = cobaltToolsResult.url;
@@ -307,12 +339,12 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
     }
     if (isVideoRequired) {
       // Top-priority attempt: internal loadvidapi resolver
-      videoFilePath = await tryLoadVidApi(url, ctx);
-      if (videoFilePath) {
+      videoFileUrl = useLoadVidApi ? await tryLoadVidApi(url, ctx) : undefined;
+      if (videoFileUrl) {
         customBackend = 'lvapi';
       }
     }
-    if (!videoFilePath) {
+    if (!videoFileUrl) {
       // Legacy chain: try without proxy first, then with proxy if needed
       let result = await fetchTwitterVideoUrl(url, false);
 
@@ -335,8 +367,8 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
       quietly(ctx, ctx.replyWithChatAction("upload_video"));
     }
     if (isVideoRequired) {
-      videoFilePath = await tryLoadVidApi(url, ctx);
-      if (videoFilePath) {
+      videoFileUrl = useLoadVidApi ? await tryLoadVidApi(url, ctx) : undefined;
+      if (videoFileUrl) {
         customBackend = 'lvapi';
       }
     }
@@ -374,6 +406,31 @@ Promise<{success: boolean, videoFileUrl?: string, videoFilePath?: string, servic
   return { success: true, videoFileUrl, videoFilePath, service, customBackend };
 }
 
+// A link is the cheapest way: Telegram takes the file itself and makes the cover.
+// It refuses files over 20 MB and links it cannot open, those are uploaded
+async function replyWithVideoResult(sourceUrl: string, result: VideoResult, ctx: Context): Promise<void> {
+  if (result.videoFileUrl) {
+    try {
+      const caption = generateVideoCaption(sourceUrl, result.service, result.customBackend);
+      await ctx.replyWithVideo(result.videoFileUrl, { caption, parse_mode: "HTML" });
+      ctx.logger.info({ msg: "video sent by link", sourceUrl });
+      return;
+    } catch (error) {
+      ctx.logger.warn({ msg: "Telegram did not take the video link, uploading the file", sourceUrl, error: String(error) });
+    }
+  }
+
+  const { videoFilePath, service, customBackend } = await downloadResult(sourceUrl, result, ctx);
+  try {
+    const caption = generateVideoCaption(sourceUrl, service, customBackend);
+    const uploadOptions = await getVideoUploadOptions(videoFilePath, videoTools);
+    await ctx.replyWithVideo(new InputFile(videoFilePath), { ...uploadOptions, caption, parse_mode: "HTML" });
+    ctx.logger.info({ msg: "video sent as a file", sourceUrl });
+  } finally {
+    await fs.rm(videoFilePath, { force: true });
+  }
+}
+
 feature.on(
   "message:entities:url",
   logHandle("message-entities-url"),
@@ -399,39 +456,21 @@ feature.on(
       }
 
       try {
-        const { success, videoFileUrl, videoFilePath: resultFilePath, service: resultService, customBackend } = await processVideoUrl(url.text, ctx);
-        let videoFilePath = resultFilePath;
+        const result = await processVideoUrl(url.text, ctx);
 
-        if (!success) {
+        if (!result.success) {
           continue;
         }
         // After processing urls and videos, we should look if we found some video file
         ctx.interactedWithUser = true;
         ctx.triggeredFeatures.push("download-video");
 
-        const caption = generateVideoCaption(url.text, resultService, customBackend);
-
         newrelic.incrementMetric("features/download-video/requests", 1);
-        if (videoFileUrl) {
-          try {
-            await ctx.replyWithVideo(videoFileUrl, { caption, parse_mode: "HTML" });
-          } catch (error) {
-            ctx.logger.error({ msg: "Error sending video", error });
-            // Telegram could not take the URL (files over 20 MB, for example): upload the file below
-            videoFilePath = await downloadFile(videoFileUrl);
-          }
-        }
-        if (videoFilePath) {
-          try {
-            const uploadOptions = await getVideoUploadOptions(videoFilePath, videoTools);
-            await ctx.replyWithVideo(new InputFile(videoFilePath), { ...uploadOptions, caption, parse_mode: "HTML" });
-          } finally {
-            await fs.rm(videoFilePath, { force: true });
-          }
-          newrelic.incrementMetric("features/download-video/responses", 1);
-        }
+        await replyWithVideoResult(url.text, result, ctx);
+        newrelic.incrementMetric("features/download-video/responses", 1);
       } catch (error) {
-        ctx.logger.error({ msg: "Error processing message", error });
+        // The error object of axios carries the signed link to the video
+        ctx.logger.error({ msg: "Error processing message", error: String(error) });
         newrelic.noticeError(toError(error), { ctx: JSON.stringify(ctx) });
         newrelic.incrementMetric("features/download-video/errors", 1);
       } finally {
@@ -586,10 +625,12 @@ composer.chosenInlineResult(/download-video-[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}
 });
 
 async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: string, ctx: Context): Promise<void> {
+  let localFilePath: string | undefined;
   try {
     ctx.logger.debug(`Starting download and replacement for URL: ${sourceUrl}`);
-    const { success, videoFileUrl, videoFilePath, service, customBackend } = await processVideoUrl(sourceUrl, ctx, true);
-    if (!success) {
+    const result = await processVideoUrl(sourceUrl, ctx, true);
+    const { videoFileUrl } = result;
+    if (!result.success) {
       ctx.logger.error(`Failed to process video URL: ${sourceUrl}`);
       await ctx.api.editMessageTextInline(inlineMessageId, `Failed to get video url. Sorry :( Please watch in your browser: ${sourceUrl}`);
       newrelic.noticeError(new Error(`Failed to get video url for: ${sourceUrl}`), {ctx: JSON.stringify(ctx), url: sourceUrl});
@@ -601,7 +642,7 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
         const urlResult = await ctx.api.editMessageMediaInline(inlineMessageId, {
           type: 'video', 
           media: videoFileUrl,
-          caption: generateVideoCaption(sourceUrl, service, customBackend),
+          caption: generateVideoCaption(sourceUrl, result.service, result.customBackend),
           parse_mode: "HTML",
         })
         ctx.logger.debug(`Update result via url: ${JSON.stringify(urlResult)}`);
@@ -614,16 +655,8 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
     }
 
     // Ensure we have a local file (download if necessary)
-    let localFilePath = videoFilePath;
-    if (!localFilePath) {
-      ctx.logger.debug(`Downloading video file locally for URL: ${videoFileUrl}`);
-      if (!videoFileUrl){
-        newrelic.noticeError(new Error("Failed to get video url"), {ctx: JSON.stringify(ctx)});
-        await ctx.api.editMessageTextInline(inlineMessageId, `Failed to get video url. Sorry, please watch in your browser: ${sourceUrl}`);
-        return;
-      }
-      localFilePath = await downloadFile(videoFileUrl);
-    }
+    const { videoFilePath, service, customBackend } = await downloadResult(sourceUrl, result, ctx);
+    localFilePath = videoFilePath;
 
     // Upload the video to the media storage chat to get a Telegram file_id
     ctx.logger.debug(`Uploading video from ${localFilePath} to media storage chat ${config.MEDIA_STORAGE_GROUP_ID}`);
@@ -642,7 +675,7 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
       {
         type: "video",
         media: sentMsg.video.file_id,
-        caption: `<a href="${sourceUrl}">Source</a> | <b>Service:</b> ${service}${customBackend ? ` (${customBackend})` : ''}<br>🚀 Создай своё итальянское животное: <b><a href="https://t.me/BrainrotAnimalBot?start=guf">@BrainrotAnimalBot</a></b>`,
+        caption: generateVideoCaption(sourceUrl, service, customBackend),
         parse_mode: "HTML",
         width: sentMsg.video.width,
         height: sentMsg.video.height,
@@ -651,13 +684,6 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
       },
       {}
     );
-    // Optionally, remove the local file after uploading
-    try {
-      await fs.unlink(localFilePath);
-      ctx.logger.debug(`Deleted local file: ${localFilePath}`);
-    } catch (unlinkErr) {
-      ctx.logger.error(`Error deleting local file: ${unlinkErr}`);
-    }
     newrelic.incrementMetric("features/download-video/inline-update-success", 1);
   } catch (error) {
     newrelic.incrementMetric("features/download-video/inline-update-error", 1);
@@ -667,6 +693,10 @@ async function downloadVideoAndReplace(sourceUrl: string, inlineMessageId: strin
       await ctx.api.editMessageTextInline(inlineMessageId, "An error occurred while processing the video.", {});
     } catch (editErr) {
       ctx.logger.error(`Failed to update inline message with error info: ${editErr}`);
+    }
+  } finally {
+    if (localFilePath) {
+      await fs.rm(localFilePath, { force: true });
     }
   }
 }
