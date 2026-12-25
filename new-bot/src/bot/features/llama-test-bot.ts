@@ -89,6 +89,16 @@ export async function createTestBot(
     }),
   })) as any);
 
+  t.mock.method(chatMessageModel, "exists", (async (filter: any) =>
+    stored.some(
+      ({ chatId, userId, message }) =>
+        chatId === filter.chatId &&
+        userId === filter.userId &&
+        filter.createdAt.$gte < new Date(1_700_000_000_000) &&
+        filter.createdAt.$lte > new Date(1_700_000_000_000) &&
+        message.message_id === filter["message.message_id"],
+    )) as any);
+
   const drawn: string[] = [];
   const edited: string[] = [];
   const opened: { url: string; key: string }[] = [];
@@ -131,6 +141,7 @@ export async function createTestBot(
 
   const logs: string[] = [];
   const sent: any[] = [];
+  const actions: string[] = [];
   let nextId = 100;
   const bot = new Bot<Context>("1:test", {
     botInfo: {
@@ -155,6 +166,10 @@ export async function createTestBot(
         ok: true,
         result: { message_id: nextId, photo: photoSizes("drawn") },
       };
+    }
+    if (method === "sendChatAction") {
+      actions.push(payload.action);
+      throw new Error("Telegram is tired");
     }
     if (method !== "sendMessage") {
       return { ok: true, result: true };
@@ -204,6 +219,7 @@ export async function createTestBot(
     drawn,
     edited,
     sent,
+    actions,
     logs,
     stored,
     records,

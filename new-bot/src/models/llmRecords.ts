@@ -14,7 +14,7 @@ const requestSchema = new mongoose.Schema(
     startedAt: { type: Date, required: true },
     finishedAt: { type: Date, required: true },
     modelMs: Number, // сколько из этого времени была занята модель
-    kind: String, // text, photo, link, draw, edit
+    kind: String, // text, photo, link, draw, edit, silent
     fail: String, // почему человек остался без ответа
     drawProblem: String,
     linkProblem: String,

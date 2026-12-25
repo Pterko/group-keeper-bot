@@ -24,6 +24,8 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
       .array(z.enum(API_CONSTANTS.ALL_UPDATE_TYPES))
       .default([]),
     BOT_ADMINS: z.array(z.string()).default([]),
+    // По этому поясу модель узнаёт дату и время
+    BOT_TIMEZONE: z.string().trim().default("Europe/Moscow"),
 
     BRAVE_SEARCH_API_KEY: z.string().trim().default(""),
     SERPKITE_API_KEY: z.string().trim().default(""),
@@ -64,6 +66,9 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
         path: ["BOT_WEBHOOK"],
       });
   }
+
+  // С опечаткой в поясе бот не ответил бы ни на один вопрос: лучше узнать сразу
+  Intl.DateTimeFormat("ru-RU", { timeZone: config.BOT_TIMEZONE });
 
   return {
     ...config,

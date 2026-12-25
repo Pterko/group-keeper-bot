@@ -53,7 +53,8 @@ export type LlmRecord = {
   startedAt: number;
   finishedAt: number;
   modelMs: number;
-  kind: "text" | "photo" | "link" | "draw" | "edit";
+  // silent: ответили на сообщение бота, но ответа не ждут, и он промолчал
+  kind: "text" | "photo" | "link" | "draw" | "edit" | "silent";
   fail?: FailReason;
   drawProblem?: string;
   linkProblem?: string;

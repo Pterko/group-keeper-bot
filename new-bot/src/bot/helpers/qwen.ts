@@ -153,6 +153,7 @@ const RUSSIAN_ONLY_GRAMMAR = String.raw`root ::= [\n -@\u005B-\u0060{-~\u00A0-\u
 
 // tool_choice: "none" не мешает модели написать вызов инструмента обычным текстом
 const NO_TOOL_CALL_GRAMMAR = String.raw`root ::= [^<]+`;
+const ANSWER_OR_NOT_GRAMMAR = `root ::= "ответить" | "молчать"`;
 
 const COMMON_LATIN_WORDS = new Set(
   "wi fi wifi ok telegram usb pdf it pc tv dj vip youtube google iphone android windows linux mac git steam tiktok instagram whatsapp discord netflix ai gpt chatgpt cs dota gta ps xbox bmw mp km kg gb mb fps".split(
@@ -319,6 +320,66 @@ export class QwenDialogs {
     return this.answer(request, undefined, true);
   }
 
+  // Ждут ли от бота ответа, если по имени его не звали. Вопрос стоит в самом конце, после
+  // той же реплики, что уйдёт в ask: прочитанное модель возьмёт из кеша. В диалог он не попадает
+  async isAnswerExpected(
+    request: QwenRequest,
+    question: string,
+  ): Promise<boolean> {
+    const dialog = this.recall(request.chatId);
+    const { message, exchanges } = await QwenDialogs.nextTurn(request, dialog);
+    const { content } = message;
+    const decision = this.generate(
+      [
+        ...exchanges.flatMap(({ messages }) => messages),
+        {
+          role: "user",
+          content:
+            typeof content === "string"
+              ? `${content}\n\n${question}`
+              : [...content, { type: "text", text: question }],
+        },
+      ],
+      { textOnly: true, grammar: ANSWER_OR_NOT_GRAMMAR, temperature: 0 },
+    );
+    try {
+      return (await decision).text === "ответить";
+    } catch (error) {
+      // Диалог не влез. Починить его умеет только ask, иначе бот молчал бы и дальше
+      if (isRejected(error)) {
+        return true;
+      }
+      throw error;
+    }
+  }
+
+  private static async nextTurn(
+    request: QwenRequest,
+    dialog?: Dialog,
+    withoutPhotos = false,
+  ) {
+    const exchanges = dialog?.exchanges ?? [];
+    const turn = await request.buildTurn(
+      dialog?.lastMessageId ?? 0,
+      exchanges.flatMap(({ photoIds }) => photoIds).pop(),
+      withoutPhotos,
+    );
+    const message: QwenMessage = {
+      role: "user",
+      content:
+        turn.photos.length > 0
+          ? [
+              ...turn.photos.map(({ dataUrl }) => ({
+                type: "image_url" as const,
+                image_url: { url: dataUrl },
+              })),
+              { type: "text" as const, text: turn.text },
+            ]
+          : turn.text,
+    };
+    return { ...turn, message, exchanges };
+  }
+
   private recall(chatId: number): Dialog | undefined {
     const dialog = this.dialogs.get(chatId);
     if (dialog && this.now() - dialog.usedAt > DIALOG_IDLE_MS) {
@@ -333,30 +394,13 @@ export class QwenDialogs {
     dialog?: Dialog,
     withoutPhotos = false,
   ): Promise<QwenAnswer> {
-    const exchanges = dialog?.exchanges ?? [];
     const {
-      text: turn,
+      message: question,
+      exchanges,
       photos,
       links = [],
       unsurePhoto,
-    } = await request.buildTurn(
-      dialog?.lastMessageId ?? 0,
-      exchanges.flatMap(({ photoIds }) => photoIds).pop(),
-      withoutPhotos,
-    );
-    const question: QwenMessage = {
-      role: "user",
-      content:
-        photos.length > 0
-          ? [
-              ...photos.map(({ dataUrl }) => ({
-                type: "image_url" as const,
-                image_url: { url: dataUrl },
-              })),
-              { type: "text" as const, text: turn },
-            ]
-          : turn,
-    };
+    } = await QwenDialogs.nextTurn(request, dialog, withoutPhotos);
     const turns = [...exchanges.flatMap(({ messages }) => messages), question];
 
     let response = await this.generate(turns);
@@ -544,7 +588,8 @@ export class QwenDialogs {
     {
       textOnly = false,
       grammar,
-    }: { textOnly?: boolean; grammar?: string } = {},
+      temperature = 0.45,
+    }: { textOnly?: boolean; grammar?: string; temperature?: number } = {},
   ): Promise<{
     text: string;
     drawing?: QwenDrawing;
@@ -566,7 +611,7 @@ export class QwenDialogs {
             (drawingTool && !textOnly
               ? MAX_DRAWING_TOKENS
               : MAX_ANSWER_TOKENS) + (think ? MAX_THINKING_TOKENS : 0),
-          temperature: 0.45,
+          temperature,
           top_k: 20,
           top_p: 0.85,
           min_p: 0.01,
