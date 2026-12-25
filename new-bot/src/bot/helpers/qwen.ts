@@ -43,6 +43,13 @@ export type QwenLinkResult = {
 };
 
 // За какой срок модель просит переписку
+const PERIODS = new Map([
+  ["сегодня", "today"],
+  ["вчера", "yesterday"],
+  ["последние часы", "hours"],
+  ["пока автора не было", "missed"],
+]);
+
 export type QwenChatWish = { period: string; hours?: number; topic?: string };
 
 // Что модель хочет прочитать и чем это откроет
@@ -261,7 +268,7 @@ function parseChatWish(
   }
   try {
     const {
-      period,
+      period: chosen,
       hours,
       topic: wanted,
     } = JSON.parse(call.function.arguments);
@@ -270,17 +277,23 @@ function parseChatWish(
         ? { topic: wanted.trim().slice(0, 200) }
         : {};
     const count = Number(hours);
+    const name = String(chosen).trim().toLowerCase();
+    const isKnown = [...PERIODS.values()].includes(name);
+    const period = PERIODS.get(name) ?? (isKnown ? name : "today");
     if (period === "hours" && count > 0) {
       return { period, hours: count, ...topic };
     }
     // Срок не назван или назван непонятно: рассказываем про сегодня
-    return {
-      period: ["yesterday", "missed"].includes(period) ? period : "today",
-      ...topic,
-    };
+    return { period: period === "hours" ? "today" : period, ...topic };
   } catch {
     return undefined;
   }
+}
+
+// Обратно в слова из описания инструмента: модель повторяет вызовы, которые видит в диалоге
+function chatParameters({ period, ...rest }: QwenChatWish): object {
+  const [name] = [...PERIODS].find(([, value]) => value === period) ?? [];
+  return { ...rest, period: name ?? "сегодня" };
 }
 
 // В диалоге остаётся только то, что разрешено инструментом: модель повторяет свои вызовы
@@ -667,7 +680,7 @@ export class QwenDialogs {
     }
     return {
       tool: this.options.chatTool,
-      parameters: chat ?? {},
+      parameters: chat ? chatParameters(chat) : {},
       result: (chat && (await request.readChat?.(chat))) ?? nothing,
       isLong: true,
     };

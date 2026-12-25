@@ -61,7 +61,7 @@ test("the bot retells the chat, remembers it and forgets on request", async (t) 
   });
 
   // Пересказ читает отдельный запрос без диалога и инструментов
-  wish = { period: "today" };
+  wish = { period: "сегодня" };
   await ask("гуф что сегодня обсуждали?");
   await bot.settled(1);
   assert.equal(bot.requests.length, 2);
