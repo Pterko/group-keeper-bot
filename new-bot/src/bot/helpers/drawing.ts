@@ -77,7 +77,7 @@ export async function preparePhoto(dataUrl: string) {
   };
 }
 
-type Account = { accountId: string; token: string };
+export type Account = { accountId: string; token: string };
 
 // Фильтр Cloudflare смотрит и на готовую картинку и порой бракует безобидную. Рисуем ещё
 // раз, прямо попросив приличную. Просьбу, которую он не принял сразу, не повторяем

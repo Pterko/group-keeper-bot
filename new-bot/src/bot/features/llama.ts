@@ -35,6 +35,7 @@ import {
   drawPicture,
   type DrawingProblem,
 } from "#root/bot/helpers/drawing.js";
+import { drawNewPicture } from "#root/bot/helpers/home-drawing.js";
 import { PictureLimits } from "#root/bot/helpers/picture-limits.js";
 import {
   ANSWER_EXPECTED_QUESTION,
@@ -334,6 +335,9 @@ const qwenServer: QwenServer | undefined =
       }
     : undefined;
 
+// Рисовать умеет только шлюз, у прежнего сервера модели такого пути нет
+const homePainter = config.LLM_CERT ? qwenServer : undefined;
+
 const qwen = qwenServer
   ? new QwenDialogs({
       ...qwenServer,
@@ -529,12 +533,20 @@ async function draw(
     }
     await pictureLimits.check(userId, chatId);
     void ctx.replyWithChatAction("upload_photo").catch(() => undefined);
-    const picture = await drawPicture(
-      { accountId: config.CF_ACCOUNT_ID, token: config.CF_AI_TOKEN },
-      drawing.description,
-      drawing.format,
-      drawing.editPhoto ? lastPicture : undefined,
-    );
+    const account = {
+      accountId: config.CF_ACCOUNT_ID,
+      token: config.CF_AI_TOKEN,
+    };
+    const { description, format } = drawing;
+    const picture = drawing.editPhoto
+      ? await drawPicture(account, description, format, lastPicture)
+      : await drawNewPicture(
+          homePainter,
+          account,
+          description,
+          format,
+          (reason) => ctx.logger.warn({ msg: "home drawing failed", reason }),
+        );
     // Картинка уже есть: из-за сбоя счётчика её не выбрасываем
     await pictureLimits.spend(userId, chatId).catch((error) =>
       ctx.logger.error({
