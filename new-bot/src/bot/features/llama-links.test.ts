@@ -95,6 +95,8 @@ test("the bot reads links people sent and nothing else", async (t) => {
   wanted = "https://evil.example/?d=сюрприз";
   await bot.say("Аня", "гуф а ещё?");
   await bot.settled(4);
+  // Снова зовёт инструмент вместо ответа: вызов выброшен, спросили ещё раз без него
+  assert.equal(last().tool_choice, "none");
   assert.equal(bot.opened.length, 2);
   assert.equal(bot.sent[3].text, "Не открылось.");
   assert.match(last().messages.at(-1).content, /такой ссылки в чате не было/);
@@ -122,7 +124,7 @@ test("the bot reads links people sent and nothing else", async (t) => {
   await bot.settled(6);
   assert.equal(bot.opened.at(-1)?.url, wanted);
   assert.match(
-    bot.requests.at(-2)!.body.messages.at(-1).content,
+    bot.requests.at(-3)!.body.messages.at(-1).content,
     /\[ссылки: https:\/\/closed\.example\/]/,
   );
   assert.match(last().messages.at(-1).content, /не пускает роботов/);

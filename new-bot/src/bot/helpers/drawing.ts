@@ -46,6 +46,13 @@ export class DrawingError extends Error {
 const MAX_SOURCE_SIDE = 500;
 const PICTURE_PIXELS = 1024 * 1024;
 
+// Все не больше мегапикселя: сверх него Cloudflare берёт больше
+const PICTURE_SIZES = new Map([
+  ["portrait", [832, 1248]],
+  ["landscape", [1248, 832]],
+]);
+const SQUARE = [1024, 1024];
+
 // Уменьшает фото и подбирает размер результата с теми же пропорциями
 export async function preparePhoto(dataUrl: string) {
   const image = await loadImage(
@@ -70,9 +77,37 @@ export async function preparePhoto(dataUrl: string) {
   };
 }
 
+export type Account = { accountId: string; token: string };
+
+// Фильтр Cloudflare смотрит и на готовую картинку и порой бракует безобидную. Рисуем ещё
+// раз, прямо попросив приличную. Просьбу, которую он не принял сразу, не повторяем
+const DECENT =
+  "Everyone is fully dressed in ordinary clothes. Wholesome, family-friendly picture, nothing suggestive.";
+
 export async function drawPicture(
-  { accountId, token }: { accountId: string; token: string },
+  account: Account,
   description: string,
+  format: string,
+  sourcePhoto?: string,
+): Promise<Buffer> {
+  try {
+    return await drawOnce(account, description, format, sourcePhoto);
+  } catch (error) {
+    const isOutputFlagged =
+      error instanceof DrawingError &&
+      error.problem === "refused" &&
+      /output has been flagged/i.test(error.message);
+    if (!isOutputFlagged || sourcePhoto) {
+      throw error;
+    }
+    return drawOnce(account, `${description}\n${DECENT}`, format);
+  }
+}
+
+async function drawOnce(
+  { accountId, token }: Account,
+  description: string,
+  format: string,
   sourcePhoto?: string,
 ): Promise<Buffer> {
   // Модель принимает только multipart, даже без картинок на входе
@@ -91,9 +126,10 @@ export async function drawPicture(
       "photo.jpg",
     );
   } else {
+    const [width, height] = PICTURE_SIZES.get(format) ?? SQUARE;
     form.append("prompt", description);
-    form.append("width", "1024");
-    form.append("height", "1024");
+    form.append("width", String(width));
+    form.append("height", String(height));
   }
 
   const response = await axios

@@ -182,6 +182,6 @@ test("the bot sees photos and draws", async (t) => {
     assert.deepEqual(body.tools, bot.requests[0].body.tools);
     assert.deepEqual(body.messages[0], bot.requests[0].body.messages[0]);
   }
-  assert.equal(bot.requests[0].body.tools.length, 1);
+  assert.equal(bot.requests[0].body.tools.length, 2);
   assert.doesNotMatch(bot.logs.join("\n"), /new-key|cf-key|1:test/);
 });

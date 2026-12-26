@@ -9,8 +9,9 @@ import { logger } from "#root/logger.js";
 import { createServer } from "#root/server/index.js";
 import { connectToDatabase } from "#root/db.js";
 import { run } from "@grammyjs/runner";
-import { startHeartbeat } from "#root/bot/helpers/llm-records.js";
-import { isLlamaAlive, llamaLoad } from "#root/bot/features/llama.js";
+import { startHeartbeat, stopDeletingTexts } from "#root/bot/helpers/llm-records.js";
+import { isLlamaAlive, llamaLoad, startChatDigests } from "#root/bot/features/llama.js";
+import { tellAdmins } from "#root/bot/helpers/model-alerts.js";
 import { surviveStrayErrors } from "#root/bot/helpers/stray-errors.js";
 
 
@@ -18,9 +19,11 @@ surviveStrayErrors();
 
 try {
   await connectToDatabase();
+  void stopDeletingTexts();
   const bot = createBot(config.BOT_TOKEN);
   const server = await createServer(bot);
-  startHeartbeat(isLlamaAlive, llamaLoad);
+  startHeartbeat(isLlamaAlive, llamaLoad, tellAdmins(bot.api));
+  startChatDigests();
 
   // Graceful shutdown
   onShutdown(async () => {

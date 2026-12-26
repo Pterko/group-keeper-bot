@@ -1,10 +1,7 @@
-import { describe, test, after } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import {
   createLoadVidApiClient,
   LoadVidApiAuthError,
@@ -20,12 +17,6 @@ const silentLogger = {
   warn: () => {},
   error: () => {},
 };
-
-const testTmpDir = path.join(os.tmpdir(), `loadvidapi-test-${process.pid}`);
-
-after(async () => {
-  await fs.rm(testTmpDir, { recursive: true, force: true });
-});
 
 interface RecordedRequest {
   method: string;
@@ -85,7 +76,6 @@ function makeClient(baseUrl: string, overrides: Record<string, unknown> = {}) {
     requestTimeoutMs: 1000,
     pollIntervalMs: 10,
     jobTimeoutMs: 1000,
-    tmpDirPath: testTmpDir,
     ...overrides,
   });
 }
@@ -228,43 +218,8 @@ describe("waitForResult", () => {
   });
 });
 
-describe("download", () => {
-  test("streams the file to a local path without the API auth header", async () => {
-    const videoBytes = "FAKE_MP4_BYTES";
-    const server = await startMockServer((req, res) => {
-      res.writeHead(200, { "Content-Type": "video/mp4" });
-      res.end(videoBytes);
-    });
-    try {
-      const client = makeClient(server.url);
-      const filePath = await client.download(`${server.url}/files/v.mp4`);
-
-      const content = await fs.readFile(filePath, "utf8");
-      assert.equal(content, videoBytes);
-      // resultUrl points to an external CDN, the API token must not leak there
-      assert.equal(server.requests[0].headers.authorization, undefined);
-      await fs.unlink(filePath);
-    } finally {
-      await server.close();
-    }
-  });
-
-  test("throws LoadVidApiError on non-2xx download response", async () => {
-    const server = await startMockServer((req, res) => {
-      sendJson(res, 404, { error: "Gone" });
-    });
-    try {
-      const client = makeClient(server.url);
-      await assert.rejects(client.download(`${server.url}/files/v.mp4`), LoadVidApiError);
-    } finally {
-      await server.close();
-    }
-  });
-});
-
-describe("resolveAndDownload", () => {
-  test("happy path: create job, poll to COMPLETED, download the file", async () => {
-    const videoBytes = "REAL_VIDEO_CONTENT";
+describe("resolve", () => {
+  test("happy path: create job, poll to COMPLETED, return the link", async () => {
     let pollCount = 0;
     const server = await startMockServer((req, res) => {
       if (req.method === "POST" && req.url === "/jobs") {
@@ -285,24 +240,17 @@ describe("resolveAndDownload", () => {
         }
         return;
       }
-      if (req.method === "GET" && req.url === "/files/result.mp4") {
-        res.writeHead(200, { "Content-Type": "video/mp4" });
-        res.end(videoBytes);
-        return;
-      }
       sendJson(res, 404, { error: "Not found" });
     });
     try {
       const client = makeClient(server.url);
-      const { job, filePath } = await client.resolveAndDownload(
+      const { job, resultUrl } = await client.resolve(
         "https://x.com/user/status/123",
       );
 
       assert.equal(job.jobId, "job-6");
       assert.equal(job.detectedService, "twitter");
-      const content = await fs.readFile(filePath, "utf8");
-      assert.equal(content, videoBytes);
-      await fs.unlink(filePath);
+      assert.equal(resultUrl, `${server.url}/files/result.mp4`);
     } finally {
       await server.close();
     }

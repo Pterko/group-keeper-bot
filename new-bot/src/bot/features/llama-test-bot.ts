@@ -3,6 +3,7 @@ import axios from "axios";
 import { Bot } from "grammy";
 import type { mock } from "node:test";
 import type { Context } from "#root/bot/context.js";
+import { fakeFind } from "#root/bot/helpers/fake-collection.js";
 
 export function photoSizes(id: string) {
   return [
@@ -32,6 +33,7 @@ export function setTestEnvironment(environment: Record<string, string> = {}) {
     OLLAMA_TOKEN: "old-key",
     LLM_URL: "",
     LLM_KEY: "",
+    LLM_CERT: "",
     CF_ACCOUNT_ID: "",
     CF_AI_TOKEN: "",
     LINK_WORKER_URL: "",
@@ -55,6 +57,9 @@ export async function createTestBot(
   const { llmRequestModel, llmTextModel } = await import(
     "#root/models/llmRecords.js"
   );
+  const { chatDigestModel } = await import("#root/models/chatDigest.js");
+  const digests: any[] = [];
+  t.mock.method(chatDigestModel, "find", fakeFind(digests) as any);
   const records: any[] = [];
   const texts: any[] = [];
   t.mock.method(llmRequestModel, "create", (async (document: any) => {
@@ -76,18 +81,35 @@ export async function createTestBot(
     stored.push(structuredClone(document));
   };
   t.mock.method(chatMessageModel, "create", save as any);
-  t.mock.method(chatMessageModel, "find", (({ chatId, $or }: any) => ({
-    sort: () => ({
-      limit: async (count: number) =>
-        stored
-          .filter(
-            ({ chatId: id, message }) =>
-              id === chatId && (message.text || ($or && message.photo)),
-          )
-          .reverse()
-          .slice(0, count),
-    }),
-  })) as any);
+  t.mock.method(chatMessageModel, "find", ((filter: any) => {
+    // Прошлую переписку ищут по времени, для диалога хватает порядка
+    if (filter.createdAt) {
+      return fakeFind(stored)(filter);
+    }
+    const { chatId, $or } = filter;
+    return {
+      sort: () => ({
+        limit: async (count: number) =>
+          stored
+            .filter(
+              ({ chatId: id, message }) =>
+                id === chatId && (message.text || ($or && message.photo)),
+            )
+            .reverse()
+            .slice(0, count),
+      }),
+    };
+  }) as any);
+
+  t.mock.method(chatMessageModel, "exists", (async (filter: any) =>
+    stored.some(
+      ({ chatId, userId, message }) =>
+        chatId === filter.chatId &&
+        userId === filter.userId &&
+        filter.createdAt.$gte < new Date(1_700_000_000_000) &&
+        filter.createdAt.$lte > new Date(1_700_000_000_000) &&
+        message.message_id === filter["message.message_id"],
+    )) as any);
 
   const drawn: string[] = [];
   const edited: string[] = [];
@@ -131,6 +153,7 @@ export async function createTestBot(
 
   const logs: string[] = [];
   const sent: any[] = [];
+  const actions: string[] = [];
   let nextId = 100;
   const bot = new Bot<Context>("1:test", {
     botInfo: {
@@ -155,6 +178,10 @@ export async function createTestBot(
         ok: true,
         result: { message_id: nextId, photo: photoSizes("drawn") },
       };
+    }
+    if (method === "sendChatAction") {
+      actions.push(payload.action);
+      throw new Error("Telegram is tired");
     }
     if (method !== "sendMessage") {
       return { ok: true, result: true };
@@ -181,7 +208,7 @@ export async function createTestBot(
       ...(text === undefined ? {} : { text }),
       ...extra,
     };
-    await save({ chatId: 7, userId: 50, message });
+    await save({ chatId: message.chat.id, userId: message.from.id, message });
     await bot.handleUpdate({ update_id: nextId, message } as any);
   };
   // Ответ идёт через очередь, ждём, пока он появится в чате и в базе
@@ -204,8 +231,10 @@ export async function createTestBot(
     drawn,
     edited,
     sent,
+    actions,
     logs,
     stored,
+    digests,
     records,
     texts,
   };

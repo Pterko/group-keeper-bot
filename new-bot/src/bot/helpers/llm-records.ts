@@ -37,7 +37,8 @@ export function failReasonOf(error: unknown): FailReason {
     return "timeout";
   }
   const status = error.response?.status ?? 0;
-  return status >= 400 && status < 500 && status !== 429
+  // 409: сервер занят сменой модели, 429: очередь
+  return status >= 400 && status < 500 && ![409, 429].includes(status)
     ? "rejected"
     : "unreachable";
 }
@@ -53,7 +54,8 @@ export type LlmRecord = {
   startedAt: number;
   finishedAt: number;
   modelMs: number;
-  kind: "text" | "photo" | "link" | "draw" | "edit";
+  // silent: ответили на сообщение бота, но ответа не ждут, и он промолчал
+  kind: "text" | "photo" | "link" | "draw" | "edit" | "recap" | "silent";
   fail?: FailReason;
   drawProblem?: string;
   linkProblem?: string;
@@ -92,7 +94,28 @@ export async function saveRecord(
   }
 }
 
+const RETRY_MS = 10 * 60_000;
+
+// Раньше база удаляла тексты через 30 дней. Индекс, который это делал, остался в уже
+// созданных базах, снимаем его. Убрать, когда все боты обновятся
+export async function stopDeletingTexts(): Promise<void> {
+  try {
+    await llmTextModel.collection.dropIndex("at_1");
+    logger.info({ msg: "llm texts are kept forever now" });
+  } catch (error) {
+    const { code, name } = error as { code?: number; name?: string };
+    // 26 и 27: коллекции или индекса уже нет
+    if (code !== 26 && code !== 27) {
+      logger.error({ msg: "llm texts may still expire", error: name, code });
+      setTimeout(() => void stopDeletingTexts(), RETRY_MS).unref();
+    }
+  }
+}
+
 const HEARTBEAT_MS = 30_000;
+// О коротких обрывах связи не сообщаем, и о новом сбое не чаще раза в 10 минут
+const ALERT_AFTER_MS = 2 * 60_000;
+const ALERT_GAP_MS = 10 * 60_000;
 
 export type BotLoad = { unanswered: number; oldestAskedAt?: number };
 
@@ -100,19 +123,40 @@ export type BotLoad = { unanswered: number; oldestAskedAt?: number };
 export function startHeartbeat(
   isModelAlive: () => Promise<boolean>,
   load: () => BotLoad,
+  // Модель упала (down) или поднялась. since: с какого времени она не отвечала
+  onModelChange: (isDown: boolean, since: number) => void = () => {},
 ): void {
   const startedAt = Date.now();
   const version = process.env.APP_VERSION || "local";
   let firstFailAt: number | undefined;
   let failures = 0;
+  let alertedSince: number | undefined;
+  let alertedAt = Number.NEGATIVE_INFINITY;
+  let successes = 0;
 
   const beat = async () => {
     if (await isModelAlive()) {
       firstFailAt = undefined;
       failures = 0;
+      successes += 1;
+      // Один удачный ответ ещё не значит, что всё наладилось
+      if (alertedSince !== undefined && successes > 1) {
+        onModelChange(false, alertedSince);
+        alertedSince = undefined;
+      }
     } else {
       firstFailAt ??= Date.now();
       failures += 1;
+      successes = 0;
+      if (
+        alertedSince === undefined &&
+        Date.now() - firstFailAt >= ALERT_AFTER_MS &&
+        Date.now() - alertedAt >= ALERT_GAP_MS
+      ) {
+        alertedSince = firstFailAt;
+        alertedAt = Date.now();
+        onModelChange(true, firstFailAt);
+      }
     }
     const { unanswered, oldestAskedAt } = load();
     // null, а не undefined: иначе в базе осталось бы прежнее значение

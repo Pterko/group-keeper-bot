@@ -4,6 +4,7 @@ import axios, { AxiosError, type AxiosResponse } from "axios";
 import {
   MAX_DIALOG_TOKENS,
   QwenDialogs,
+  digestWithQwen,
   findForeignWords,
   wantsOtherLanguage,
   type QwenMessage,
@@ -13,7 +14,6 @@ import {
 
 type Body = {
   messages: QwenMessage[];
-  grammar?: string;
   tools?: QwenTool[];
   tool_choice?: string;
 };
@@ -195,22 +195,34 @@ test("an idle dialog starts again from recent messages", async (t) => {
   assert.deepEqual(next.after, [0]);
 });
 
-test("foreign words cause one retry with Russian letters only", async (t) => {
-  const { bodies } = mockServer(t, ({ grammar }) =>
-    reply(grammar ? "Вкус отличный." : "Отличный taste 除了."),
+test("foreign words cause one request to say the same in Russian", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) =>
+    reply(call === 1 ? "Отличный taste 除了." : "Вкус отличный."),
   );
   const answer = await new QwenDialogs(options).ask(request(1, "как еда?"));
   assert.equal(answer.text, "Вкус отличный.");
   assert.equal(answer.retried, true);
   assert.deepEqual(answer.foreignWords, ["taste", "除了"]);
   assert.equal(bodies.length, 2);
-  assert.deepEqual(bodies[1].messages, bodies[0].messages);
+  const added = bodies[1].messages.slice(bodies[0].messages.length);
+  assert.deepEqual(
+    bodies[1].messages.slice(0, bodies[0].messages.length),
+    bodies[0].messages,
+  );
+  assert.deepEqual(added[0], {
+    role: "assistant",
+    content: "Отличный taste 除了.",
+  });
+  assert.match(
+    added[1].content as string,
+    /по-русски, без слов: taste, 除了\./,
+  );
 });
 
-test("the first answer survives a failed or empty retry", async (t) => {
-  for (const bad of [failure(500), reply("")]) {
-    const { post } = mockServer(t, ({ grammar }) =>
-      grammar ? bad : reply("Отличный taste."),
+test("the first answer survives a failed, empty or equally bad retry", async (t) => {
+  for (const bad of [failure(500), reply(""), reply("Мерзкий smell.")]) {
+    const { post } = mockServer(t, (_body, call) =>
+      call === 1 ? reply("Отличный taste.") : bad,
     );
     // eslint-disable-next-line no-await-in-loop
     const answer = await new QwenDialogs(options).ask(request(1, "как еда?"));
@@ -260,6 +272,29 @@ test("questions queued out of order do not move the dialog back", async (t) => {
   const next = request(110, "следующий");
   await dialogs.ask(next);
   assert.deepEqual(next.after, [105]);
+});
+
+test("an answer in flight does not bring a forgotten dialog back", async (t) => {
+  mockServer(t, () => reply("Да."));
+  const dialogs = new QwenDialogs(options);
+  await askAndSend(dialogs, request(100, "старое"), "Да.");
+  // Обработчики работают одновременно: поздний вопрос мог начаться до просьбы забыть
+  for (const [asked, cleared] of [
+    [105, 106],
+    [111, 110],
+  ]) {
+    const { remember } = await dialogs.ask(request(asked, "в пути"));
+    dialogs.forget(1, cleared);
+    remember("Да.");
+    const next = request(120, "новое");
+    await dialogs.ask(next);
+    assert.deepEqual(next.after, [cleared]);
+  }
+  // После просьбы диалог снова копится
+  await askAndSend(dialogs, request(130, "ещё"), "Да.");
+  const next = request(140, "и ещё");
+  await dialogs.ask(next);
+  assert.deepEqual(next.after, [130]);
 });
 
 test("findForeignWords", () => {
@@ -330,13 +365,16 @@ function toolCall(argument: string, name = "draw_picture") {
 test("a drawing request is returned and stays in the dialog as a tool call", async (t) => {
   const { bodies } = mockServer(t, (_body, call) =>
     call === 1
-      ? toolCall('{"description":" рыжая\\n лиса ","caption":"Лови"}')
+      ? toolCall(
+          '{"description":" рыжая\\n лиса ","format":"portrait","caption":"Лови"}',
+        )
       : reply("Ага."),
   );
   const dialogs = new QwenDialogs({ ...options, drawingTool });
   const answer = await dialogs.ask(request(1, "нарисуй лису"));
   assert.deepEqual(answer.drawing, {
     description: "рыжая лиса",
+    format: "portrait",
     caption: "Лови",
     editPhoto: false,
   });
@@ -347,11 +385,34 @@ test("a drawing request is returned and stays in the dialog as a tool call", asy
   assert.deepEqual(bodies[1].tools, bodies[0].tools);
   const [call, result, caption] = bodies[1].messages.slice(2);
   assert.equal(call.tool_calls?.[0].function.name, "draw_picture");
+  assert.match(
+    call.tool_calls?.[0].function.arguments ?? "",
+    /"format":"portrait"/,
+  );
   assert.deepEqual(
     [result.role, result.tool_call_id, result.content],
     ["tool", call.tool_calls?.[0].id, "нарисовано"],
   );
   assert.deepEqual(caption, { role: "assistant", content: "Лови" });
+});
+
+test("an unknown picture format becomes a square", async (t) => {
+  for (const [format, expected] of [
+    [',"format":1', "square"],
+    ["", "square"],
+    [',"format":null', "square"],
+    [',"format":"круглая"', "square"],
+    [',"format":" Landscape"', "landscape"],
+  ]) {
+    const { post } = mockServer(t, () =>
+      toolCall(`{"description":"лиса","caption":"а"${format}}`),
+    );
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    // eslint-disable-next-line no-await-in-loop
+    const answer = await dialogs.ask(request(1, "нарисуй лису"));
+    assert.equal(answer.drawing?.format, expected);
+    post.mock.restore();
+  }
 });
 
 test("a broken or unwanted drawing request becomes a plain answer", async (t) => {
@@ -373,7 +434,7 @@ test("a broken or unwanted drawing request becomes a plain answer", async (t) =>
     assert.equal(answer.drawing, undefined);
     assert.equal(answer.text, "Просто ответ.");
     assert.equal(bodies.length, 2);
-    assert.match(bodies[1].grammar ?? "", /\[\^<]/);
+    assert.equal(bodies[1].tool_choice, "none");
     post.mock.restore();
   }
 });
@@ -515,7 +576,77 @@ test("an unreadable page is admitted instead of an error", async (t) => {
     const answer = await dialogs.ask(linkRequest(1));
     assert.equal(answer.text, "Не прочиталось.");
     assert.equal(bodies.length, 3);
+    assert.equal(bodies[1].tool_choice, "none");
     assert.equal(bodies[2].messages.at(-1)?.role, "tool");
     post.mock.restore();
+  }
+});
+
+// Вызов инструмента не влез в предел, и сервер его выбросил
+const cutOff = {
+  data: { choices: [{ message: { content: null }, finish_reason: "length" }] },
+};
+
+test("words before a dropped tool call are not taken for an answer", async (t) => {
+  const { bodies } = mockServer(t, (_body, call) => {
+    if (call === 1) {
+      return reply("Отличный taste.");
+    }
+    return call === 2
+      ? {
+          data: {
+            choices: [
+              {
+                message: {
+                  content: "Сейчас.",
+                  tool_calls: toolCall("{}").data.choices[0].message.tool_calls,
+                },
+              },
+            ],
+          },
+        }
+      : reply('Вкус отличный. <tool_call>{"name":"draw_picture"');
+  });
+  const dialogs = new QwenDialogs({ ...options, drawingTool });
+  const answer = await dialogs.ask(request(1, "как еда?"));
+  assert.equal(bodies[2].tool_choice, "none");
+  assert.equal(answer.text, "Вкус отличный.");
+});
+
+test("whether an answer is expected is read from one word or a tool call", async (t) => {
+  const cases: [unknown, boolean][] = [
+    [reply("ответить"), true],
+    [reply("**Ответить.**"), true],
+    [reply("молчать"), false],
+    [reply("Молчать, это не вопрос, чтобы ответить"), false],
+    [reply(""), false],
+    [toolCall('{"description":"лиса","caption":"а"}'), true],
+    [cutOff, true],
+    [failure(400), true],
+  ];
+  for (const [answer, expected] of cases) {
+    const { bodies, post } = mockServer(t, () => answer);
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    assert.equal(
+      // eslint-disable-next-line no-await-in-loop
+      await dialogs.isAnswerExpected(request(1, "ну"), "ответить или молчать"),
+      expected,
+    );
+    // Инструменты в запросе те же, что в самом ответе: начало запроса не меняется
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(bodies[0].tools, [drawingTool]);
+    assert.equal(bodies[0].tool_choice, "auto");
+    post.mock.restore();
+  }
+});
+
+test("every request names its own presence penalty and no grammar", async (t) => {
+  const { bodies } = mockServer(t, () => reply("Да."));
+  await new QwenDialogs(options).ask(request(1, "раз"));
+  await digestWithQwen(options, "задание", "чат", new AbortController().signal);
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    assert.equal((body as { presence_penalty?: number }).presence_penalty, 0);
+    assert.ok(!("grammar" in body));
   }
 });

@@ -55,7 +55,11 @@ async function readBot(database: mongo.Db, since: number) {
   const [records, starts, state] = await Promise.all([
     database
       .collection("llmRequests")
-      .find({ finishedAt: { $gt: new Date(since) } }, options)
+      // silent: бот решил, что ответа от него не ждут
+      .find(
+        { finishedAt: { $gt: new Date(since) }, kind: { $ne: "silent" } },
+        options,
+      )
       .project(Object.fromEntries(REQUEST_FIELDS.map((field) => [field, 1])))
       .sort({ finishedAt: -1 })
       .limit(MAX_RECORDS)

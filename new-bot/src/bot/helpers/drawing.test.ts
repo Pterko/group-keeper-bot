@@ -12,7 +12,7 @@ test("drawPicture sends only the description and returns the image", async (t) =
   const post = t.mock.method(axios, "post", async () => ({
     data: { result: { image: Buffer.from("jpeg").toString("base64") } },
   }));
-  const picture = await drawPicture(account, "лиса");
+  const picture = await drawPicture(account, "лиса", "square");
   assert.equal(picture.toString(), "jpeg");
   const [url, form] = post.mock.calls[0].arguments as unknown as [
     string,
@@ -27,6 +27,24 @@ test("drawPicture sends only the description and returns the image", async (t) =
       ["height", "1024"],
     ],
   );
+});
+
+test("a new picture gets the requested format and never costs more", async (t) => {
+  const post = t.mock.method(axios, "post", async () => ({
+    data: { result: { image: "anBlZw==" } },
+  }));
+  for (const [format, width, height] of [
+    ["portrait", 832, 1248],
+    ["landscape", 1248, 832],
+    ["круглая", 1024, 1024],
+  ] as const) {
+    // eslint-disable-next-line no-await-in-loop
+    await drawPicture(account, "лиса", format);
+    const form = post.mock.calls.at(-1)!.arguments[1] as unknown as FormData;
+    assert.equal(form.get("width"), String(width));
+    assert.equal(form.get("height"), String(height));
+    assert.ok(width * height <= 1024 * 1024);
+  }
 });
 
 const photo = (width: number, height: number) =>
@@ -50,7 +68,7 @@ test("a photo to edit is shrunk below 512 px and keeps its proportions", async (
   const post = t.mock.method(axios, "post", async () => ({
     data: { result: { image: "anBlZw==" } },
   }));
-  await drawPicture(account, "надень колпак", photo(1280, 960));
+  await drawPicture(account, "надень колпак", "portrait", photo(1280, 960));
   const form = post.mock.calls[0].arguments[1] as unknown as FormData;
   assert.match(String(form.get("prompt")), /^надень колпак\nKeep everything/);
   assert.equal(form.get("width"), "1184");
@@ -72,11 +90,52 @@ test("drawPicture explains failures without the key", async (t) => {
       } as AxiosResponse);
     });
     // eslint-disable-next-line no-await-in-loop
-    await assert.rejects(drawPicture(account, "x"), (error: DrawingError) => {
+    await assert.rejects(drawPicture(account, "x", "square"), (error: DrawingError) => {
       assert.equal(error.problem, problem);
       assert.doesNotMatch(error.message, /cf-secret/);
       return true;
     });
+    post.mock.restore();
+  }
+});
+
+test("a flagged new picture is drawn once more, asking for a decent one", async (t) => {
+  const flagged = (message: string) =>
+    new AxiosError("bad", "ERR", undefined, undefined, {
+      status: 400,
+      data: { errors: [{ code: 3030, message }] },
+    } as AxiosResponse);
+  const output = "Your output has been flagged. Please choose another prompt";
+  const image = { data: { result: { image: "anBlZw==" } } };
+  for (const { answers, source, calls, isDrawn } of [
+    { answers: [flagged(output), image], calls: 2, isDrawn: true },
+    { answers: [flagged(output), flagged(output)], calls: 2, isDrawn: false },
+    { answers: [flagged("Input flagged")], calls: 1, isDrawn: false },
+    {
+      answers: [flagged(output)],
+      source: photo(400, 300),
+      calls: 1,
+      isDrawn: false,
+    },
+  ]) {
+    const post = t.mock.method(axios, "post", async () => {
+      const answer = answers.shift();
+      if (answer instanceof Error) {
+        throw answer;
+      }
+      return answer;
+    });
+    const drawing = drawPicture(account, "лиса", "portrait", source);
+    // eslint-disable-next-line no-await-in-loop
+    await (isDrawn
+      ? drawing
+      : assert.rejects(drawing, { problem: "refused" }));
+    assert.equal(post.mock.callCount(), calls);
+    if (calls === 2) {
+      const form = post.mock.calls[1].arguments[1] as unknown as FormData;
+      assert.match(String(form.get("prompt")), /^лиса\nEveryone is fully dressed/);
+      assert.equal(form.get("width"), "832");
+    }
     post.mock.restore();
   }
 });

@@ -56,6 +56,7 @@ RUN node -e "const { createCanvas, loadImage } = require('canvas'); loadImage(cr
     node --input-type=module -e "const { i18n } = await import('#root/bot/i18n.js'); if (!i18n.locales.includes('ru')) process.exit(1)" && \
     ffmpeg -hide_banner -version >/dev/null && \
     ffprobe -hide_banner -version >/dev/null && \
+    timeout 120 node --test build/src/bot/helpers/video-upload-options.test.js && \
     yt-dlp --version >/dev/null && \
     test -s locales/ru.ftl && \
     test -s ../haarcascade_frontalcatface_extended.xml
