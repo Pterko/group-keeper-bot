@@ -78,6 +78,11 @@ import {
   type QwenRequest,
 } from "#root/bot/helpers/qwen.js";
 import {
+  agentFor,
+  checkQwen,
+  type QwenServer,
+} from "#root/bot/helpers/qwen-server.js";
+import {
   EmptyAnswerError,
   failReasonOf,
   saveRecord,
@@ -317,30 +322,40 @@ function describeLinks(links: string[]): string {
 const canDraw = Boolean(config.CF_ACCOUNT_ID && config.CF_AI_TOKEN);
 const canReadLinks = Boolean(config.LINK_WORKER_URL && config.LINK_WORKER_KEY);
 
-const qwen =
+// С негодным сертификатом бот не запустится: лучше узнать сразу, чем молча не отвечать
+const qwenServer: QwenServer | undefined =
   config.LLM_URL && config.LLM_KEY
-    ? new QwenDialogs({
+    ? {
         url: config.LLM_URL,
         key: config.LLM_KEY,
-        opening: [
-          {
-            role: "system",
-            content: buildQwenSystemPrompt(canDraw, canReadLinks, true),
-          },
-          ...fewShotMessages,
-        ],
-        trim: (answer, finishReason, isLong) =>
-          trimAnswer(
-            answer,
-            finishReason,
-            isLong ? MAX_RECAP_LENGTH : MAX_QWEN_ANSWER_LENGTH,
-          ),
-        drawingTool: canDraw ? drawingTool : undefined,
-        linkTool: canReadLinks ? linkTool : undefined,
-        chatTool,
-        onModelTime: addModelTime,
-      })
+        agent: config.LLM_CERT
+          ? agentFor(config.LLM_URL, config.LLM_CERT)
+          : undefined,
+      }
     : undefined;
+
+const qwen = qwenServer
+  ? new QwenDialogs({
+      ...qwenServer,
+      opening: [
+        {
+          role: "system",
+          content: buildQwenSystemPrompt(canDraw, canReadLinks, true),
+        },
+        ...fewShotMessages,
+      ],
+      trim: (answer, finishReason, isLong) =>
+        trimAnswer(
+          answer,
+          finishReason,
+          isLong ? MAX_RECAP_LENGTH : MAX_QWEN_ANSWER_LENGTH,
+        ),
+      drawingTool: canDraw ? drawingTool : undefined,
+      linkTool: canReadLinks ? linkTool : undefined,
+      chatTool,
+      onModelTime: addModelTime,
+    })
+  : undefined;
 
 const pictureLimits = new PictureLimits({
   get: async (key) => (await pictureCountModel.findById(key))?.count ?? 0,
@@ -1008,14 +1023,14 @@ const QUIET_MS = 2 * 60_000;
 let lastTaskAt = 0; // когда бот последний раз был занят вопросом
 
 const digests =
-  qwen &&
+  qwenServer &&
   new DigestWriter({
     timeZone: config.BOT_TIMEZONE,
     // Пауза в разговоре: иначе конспекты вытесняли бы из памяти модели живой диалог
     isIdle: () => queue.idle() && Date.now() - lastTaskAt > QUIET_MS,
     write: async (text, signal) => {
       const answer = await digestWithQwen(
-        { url: config.LLM_URL, key: config.LLM_KEY },
+        qwenServer,
         DIGEST_PROMPT,
         text,
         signal,
@@ -1039,12 +1054,8 @@ export function llamaLoad(): BotLoad {
 
 export async function isLlamaAlive(): Promise<boolean> {
   try {
-    await (qwen
-      ? axios.get(new URL("/health", config.LLM_URL).href, {
-          headers: { Authorization: `Bearer ${config.LLM_KEY}` },
-          timeout: 5000,
-          maxRedirects: 0,
-        })
+    await (qwenServer
+      ? checkQwen(qwenServer)
       : axios.get(OLLAMA_CHAT_URL.replace(/chat$/, "version"), {
           headers: axiosConfig.headers,
           timeout: 5000,

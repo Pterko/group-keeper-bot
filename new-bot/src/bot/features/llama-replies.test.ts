@@ -21,7 +21,7 @@ const lastText = (request: any): string => {
     : content.map((part: any) => part.text ?? "").join("\n");
 };
 const isDecision = (body: any) =>
-  body.grammar === `root ::= "ответить" | "молчать"`;
+  lastText({ body }).endsWith("Напиши одно слово: ответить или молчать.");
 const pause = () =>
   new Promise((resolve) => {
     setTimeout(resolve, 60);

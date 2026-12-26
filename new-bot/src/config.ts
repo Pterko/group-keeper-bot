@@ -33,9 +33,11 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
     MONGODB_URI: z.string(),
     OLLAMA_URL: z.string().default("http://localhost:11434"),
     OLLAMA_TOKEN: z.string().default(""),
-    // Qwen4 на llama-server. Заданы адрес и ключ: отвечает она, иначе прежняя Ollama
+    // Qwen4 дома, за шлюзом. Заданы адрес и ключ: отвечает она, иначе прежняя Ollama
     LLM_URL: z.string().trim().default(""),
     LLM_KEY: z.string().trim().default(""),
+    // Сертификат шлюза в base64 одной строкой: бот доверяет только ему
+    LLM_CERT: z.string().trim().default(""),
     // Рисование через Cloudflare Workers AI. Без обоих значений бот не рисует
     CF_ACCOUNT_ID: z.string().trim().default(""),
     CF_AI_TOKEN: z.string().trim().default(""),

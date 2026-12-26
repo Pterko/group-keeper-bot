@@ -37,7 +37,8 @@ export function failReasonOf(error: unknown): FailReason {
     return "timeout";
   }
   const status = error.response?.status ?? 0;
-  return status >= 400 && status < 500 && status !== 429
+  // 409: сервер занят сменой модели, 429: очередь
+  return status >= 400 && status < 500 && ![409, 429].includes(status)
     ? "rejected"
     : "unreachable";
 }

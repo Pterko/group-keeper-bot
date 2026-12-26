@@ -1,6 +1,7 @@
 import axios from "axios";
+import { postToQwen, type QwenServer } from "./qwen-server.js";
 
-// Ответчик на Qwen4 через llama-server (формат OpenAI). Модель стоит дома, перед ней
+// Ответчик на Qwen4 (формат OpenAI). Модель стоит дома, перед ней
 // шлюз с ключом. Здесь нет ни Telegram, ни базы, поэтому всё проверяется тестами.
 
 type QwenPart =
@@ -76,9 +77,7 @@ type QwenResponse = {
   };
 };
 
-export type QwenOptions = {
-  url: string;
-  key: string;
+export type QwenOptions = QwenServer & {
   // Начало разговора: характер бота и примеры. Не меняется, поэтому модель держит его в кеше.
   opening: QwenMessage[];
   // Обрезает ответ до того вида, в котором он уйдёт в чат
@@ -174,14 +173,23 @@ const MAX_DRAWING_TOKENS = 700; // описание картинки длинн�
 const MAX_THINKING_TOKENS = 600;
 const MAX_LONG_ANSWER_TOKENS = 700;
 const MAX_DIGEST_TOKENS = 400;
+const MAX_DECISION_TOKENS = 16;
 const MAX_DESCRIPTION_LENGTH = 1500;
 
-// Только кириллица, цифры, знаки и эмодзи
-const RUSSIAN_ONLY_GRAMMAR = String.raw`root ::= [\n -@\u005B-\u0060{-~\u00A0-\u00BF\u0400-\u04FF\u2000-\u27BF\u2B00-\u2BFF\uFE0F\U0001F000-\U0001FAFF]+`;
+// Общие для всех запросов настройки генерации. presence_penalty назван явно:
+// у сервера для режима без рассуждений свой, 1,5, с ним ответы другие
+const SAMPLING = {
+  top_k: 20,
+  top_p: 0.85,
+  min_p: 0.01,
+  presence_penalty: 0,
+  repeat_penalty: 1.05,
+};
 
-// tool_choice: "none" не мешает модели написать вызов инструмента обычным текстом
-const NO_TOOL_CALL_GRAMMAR = String.raw`root ::= [^<]+`;
-const ANSWER_OR_NOT_GRAMMAR = `root ::= "ответить" | "молчать"`;
+// Что делать с инструментами. use: модель может их позвать. ignore: список в запросе
+// остаётся, иначе сменилось бы самое его начало и модель перечитала бы весь диалог, но
+// вызов ни к чему не приведёт. none: списка нет вовсе, позвать нечего
+type ToolMode = "use" | "ignore" | "none";
 
 const COMMON_LATIN_WORDS = new Set(
   "wi fi wifi ok telegram usb pdf it pc tv dj vip youtube google iphone android windows linux mac git steam tiktok instagram whatsapp discord netflix ai gpt chatgpt cs dota gta ps xbox bmw mp km kg gb mb fps".split(
@@ -230,6 +238,11 @@ export function wantsOtherLanguage(question: string): boolean {
     /(?:^|\s)(?:по|на)[\s-][а-яё]+ск(?:и|ом)(?![а-яё])/i.test(text) ||
     (/\p{L}/u.test(text) && !/[а-яё]/i.test(text))
   );
+}
+
+function rewriteInRussian(foreignWords: string[]): string {
+  const words = foreignWords.slice(0, 10).join(", ");
+  return `Напиши свой последний ответ ещё раз, но целиком по-русски, без слов: ${words}. Смысл и тон те же. Пришли только сам ответ.`;
 }
 
 function textOf({ content }: QwenMessage): string {
@@ -344,33 +357,14 @@ function isRejected(error: unknown): boolean {
   );
 }
 
-async function postToQwen(
-  { url, key }: { url: string; key: string },
-  body: object,
-  signal?: AbortSignal,
-): Promise<QwenResponse> {
-  const { data } = await axios.post<QwenResponse>(
-    new URL("/v1/chat/completions", url).href,
-    body,
-    {
-      headers: { Authorization: `Bearer ${key}` },
-      timeout: 180_000,
-      maxRedirects: 0, // ключ не должен уйти на другой адрес
-      maxContentLength: 1024 * 1024,
-      signal,
-    },
-  );
-  return data;
-}
-
 // Конспект переписки: отдельный запрос без характера, диалога и инструментов
 export async function digestWithQwen(
-  server: { url: string; key: string },
+  server: QwenServer,
   prompt: string,
   text: string,
   signal: AbortSignal,
 ): Promise<{ text: string; finishReason?: string }> {
-  const data = await postToQwen(
+  const data = await postToQwen<QwenResponse>(
     server,
     {
       messages: [
@@ -381,10 +375,7 @@ export async function digestWithQwen(
       cache_prompt: true,
       max_tokens: MAX_DIGEST_TOKENS,
       temperature: 0.3,
-      top_k: 20,
-      top_p: 0.85,
-      min_p: 0.01,
-      repeat_penalty: 1.05,
+      ...SAMPLING,
       chat_template_kwargs: { enable_thinking: false },
     },
     signal,
@@ -460,10 +451,12 @@ export class QwenDialogs {
               : [...content, { type: "text", text: question }],
         },
       ],
-      { textOnly: true, grammar: ANSWER_OR_NOT_GRAMMAR, temperature: 0 },
+      { tools: "ignore", temperature: 0, maxTokens: MAX_DECISION_TOKENS },
     );
     try {
-      return (await decision).text === "ответить";
+      const { text, calledTool } = await decision;
+      // Уже тянется рисовать или открывать ссылку: значит, просят его
+      return calledTool || /^[^а-яё]*ответить/i.test(text);
     } catch (error) {
       // Диалог не влез. Починить его умеет только ask, иначе бот молчал бы и дальше
       if (isRejected(error)) {
@@ -551,7 +544,7 @@ export class QwenDialogs {
     const wantsTool = response.drawing ?? response.link ?? response.chat;
     if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
-      response = await this.generate(turns, { textOnly: true });
+      response = await this.generate(turns, { tools: "none" });
     }
 
     let asked = turns;
@@ -578,26 +571,31 @@ export class QwenDialogs {
     // а на фото могут быть любые надписи
     const anyLanguage =
       wantsOtherLanguage(request.question) || photos.length > 0;
+    const chatText = asked
+      .filter(({ role }) => role === "user")
+      .map((message) => textOf(message))
+      .join("\n");
+    // На страницах полно английских названий, ловим только иероглифы и подобное
+    const foreignIn = (text: string) =>
+      findForeignWords(text, chatText).filter(
+        (word) => !byPage || !/^\p{Script=Latin}+$/u.test(word),
+      );
     const foreignWords =
       response.drawing || anyLanguage || dialog?.anyLanguage
         ? []
-        : findForeignWords(
-            response.text,
-            asked
-              .filter(({ role }) => role === "user")
-              .map((message) => textOf(message))
-              .join("\n"),
-            // На страницах полно английских названий, ловим только иероглифы и подобное
-          ).filter((word) => !byPage || !/^\p{Script=Latin}+$/u.test(word));
+        : foreignIn(response.text);
     let retried = false;
     if (foreignWords.length > 0) {
-      // Повтор не удался: лучше ответ с чужим словом, чем никакого
-      const second = await this.generate(asked, {
-        textOnly: true,
-        grammar: RUSSIAN_ONLY_GRAMMAR,
-        isLong,
-      }).catch(() => {});
-      if (second?.text) {
+      // Повтор не удался или не лучше: пусть будет ответ с чужим словом, чем никакого
+      const second = await this.sayInWords(
+        [
+          ...asked,
+          { role: "assistant", content: response.text },
+          { role: "user", content: rewriteInRussian(foreignWords) },
+        ],
+        { byPage, isLong },
+      ).catch(() => {});
+      if (second?.text && foreignIn(second.text).length < foreignWords.length) {
         response = second;
         retried = true;
       }
@@ -699,10 +697,7 @@ export class QwenDialogs {
     if (pageTurn) {
       const asked: QwenMessage[] = [{ role: "user", content: pageTurn }];
       try {
-        const response = await this.generate(asked, {
-          textOnly: true,
-          isLong,
-        });
+        const response = await this.generate(asked, { tools: "none", isLong });
         if (response.text) {
           return { response, asked, toolMessages: describe(result) };
         }
@@ -716,8 +711,22 @@ export class QwenDialogs {
     }
     const toolMessages = describe(outcome);
     const asked = [...turns, ...toolMessages];
-    const response = await this.generate(asked, { textOnly: true });
+    const response = await this.sayInWords(asked);
     return { response, asked, toolMessages };
+  }
+
+  // Ответ только словами. Позвала инструмент: вызов выбрасываем и просим ещё раз, уже
+  // без инструментов. Чужую страницу модель с ними не читает вовсе
+  private async sayInWords(
+    turns: QwenMessage[],
+    { byPage = false, isLong = false } = {},
+  ) {
+    const response = byPage
+      ? undefined
+      : await this.generate(turns, { tools: "ignore", isLong });
+    return response?.text && !response.calledTool
+      ? response
+      : this.generate(turns, { tools: "none", isLong });
   }
 
   // Рисунок и ссылка остаются в диалоге настоящим вызовом инструмента: увидев вместо него
@@ -751,70 +760,69 @@ export class QwenDialogs {
   private async generate(
     turns: QwenMessage[],
     {
-      textOnly = false,
-      grammar,
+      tools: mode = "use",
       temperature = 0.45,
       isLong = false,
+      maxTokens,
     }: {
-      textOnly?: boolean;
-      grammar?: string;
+      tools?: ToolMode;
       temperature?: number;
       isLong?: boolean;
+      maxTokens?: number;
     } = {},
   ): Promise<{
     text: string;
     drawing?: QwenDrawing;
     link?: string;
     chat?: QwenChatWish;
+    calledTool: boolean;
     data: QwenResponse;
   }> {
     const { drawingTool, linkTool, chatTool } = this.options;
     const tools = [drawingTool, linkTool, chatTool].filter(Boolean);
-    const think = Boolean(this.options.think) && !textOnly;
+    const mayCall = mode === "use";
+    const think = Boolean(this.options.think) && mayCall;
     const answerTokens = isLong ? MAX_LONG_ANSWER_TOKENS : MAX_ANSWER_TOKENS;
     const startedAt = Date.now();
-    const data = await postToQwen(this.options, {
+    const data = await postToQwen<QwenResponse>(this.options, {
       messages: [...this.options.opening, ...turns],
       stream: false,
       cache_prompt: true,
       max_tokens:
-        (drawingTool && !textOnly ? MAX_DRAWING_TOKENS : answerTokens) +
-        (think ? MAX_THINKING_TOKENS : 0),
+        maxTokens ??
+        (drawingTool && mayCall ? MAX_DRAWING_TOKENS : answerTokens) +
+          (think ? MAX_THINKING_TOKENS : 0),
       temperature,
-      top_k: 20,
-      top_p: 0.85,
-      min_p: 0.01,
-      repeat_penalty: 1.05,
+      ...SAMPLING,
       chat_template_kwargs: think
         ? { enable_thinking: true, reasoning_effort: "low" }
         : { enable_thinking: false },
-      // Список инструментов стоит в самом начале запроса. Он всегда одинаковый,
-      // даже когда звать их нельзя, иначе модель перечитывала бы весь диалог
       ...(tools.length > 0
         ? {
             tools,
-            tool_choice: textOnly ? "none" : "auto",
+            tool_choice: mode === "none" ? "none" : "auto",
             parallel_tool_calls: false,
           }
         : {}),
-      ...(textOnly ? { grammar: grammar ?? NO_TOOL_CALL_GRAMMAR } : {}),
     }).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
     const [choice] = data.choices ?? [];
     const content = choice?.message?.content ?? "";
+    const calls = choice?.message?.tool_calls ?? [];
+    const callAt = content.indexOf("<tool_call");
+    // Вызов, не влезший в предел, сервер может выбросить целиком: ни текста, ни вызова
+    const isCutCall = !content.trim() && choice?.finish_reason === "length";
+    // Вызов инструмента обычным текстом: в чате ему не место. Если инструментов и не было,
+    // годится то, что модель сказала до него
+    const said =
+      mode === "none" && callAt >= 0 ? content.slice(0, callAt) : content;
     return {
-      // Недописанный вызов инструмента приходит обычным текстом, в чате ему не место
-      text: content.includes("<tool_call")
+      text: said.includes("<tool_call")
         ? ""
-        : this.options.trim(content, choice?.finish_reason, isLong),
-      drawing: textOnly
-        ? undefined
-        : parseDrawing(choice?.message?.tool_calls, drawingTool),
-      link: textOnly
-        ? undefined
-        : parseLink(choice?.message?.tool_calls, linkTool),
-      chat: textOnly
-        ? undefined
-        : parseChatWish(choice?.message?.tool_calls, chatTool),
+        : this.options.trim(said, choice?.finish_reason, isLong),
+      drawing: mayCall ? parseDrawing(calls, drawingTool) : undefined,
+      link: mayCall ? parseLink(calls, linkTool) : undefined,
+      chat: mayCall ? parseChatWish(calls, chatTool) : undefined,
+      calledTool: calls.length > 0 || callAt >= 0 || isCutCall,
       data,
     };
   }

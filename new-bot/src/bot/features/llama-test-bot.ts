@@ -33,6 +33,7 @@ export function setTestEnvironment(environment: Record<string, string> = {}) {
     OLLAMA_TOKEN: "old-key",
     LLM_URL: "",
     LLM_KEY: "",
+    LLM_CERT: "",
     CF_ACCOUNT_ID: "",
     CF_AI_TOKEN: "",
     LINK_WORKER_URL: "",
