@@ -115,6 +115,8 @@ export async function createTestBot(
   const edited: string[] = [];
   const opened: { url: string; key: string }[] = [];
   const requests: { url: string; body: any; key: string }[] = [];
+  // Прогревы идут отдельно: тестам важно, что бот спросил у модели
+  const warmUps: any[] = [];
   t.mock.method(axios, "post", (async (url: string, body: any, extra: any) => {
     if (url.includes("cloudflare")) {
       const prompt = body.get("prompt");
@@ -132,6 +134,10 @@ export async function createTestBot(
     if (url.includes("worker.test")) {
       opened.push({ url: body.url, key: extra.headers.Authorization });
       return { data: readLink(body.url) };
+    }
+    if (body.max_tokens === 1) {
+      warmUps.push(structuredClone(body));
+      return { data: { timings: { cache_n: 0, prompt_n: 1900 } } };
     }
     requests.push({
       url,
@@ -227,6 +233,7 @@ export async function createTestBot(
     say,
     settled,
     requests,
+    warmUps,
     opened,
     drawn,
     edited,

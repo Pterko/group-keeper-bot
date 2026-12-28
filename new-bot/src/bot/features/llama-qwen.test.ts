@@ -35,6 +35,17 @@ test("with LLM_URL and LLM_KEY the bot keeps one growing Qwen dialog", async (t)
   const start = first.body.messages.length;
   assert.deepEqual(second.body.messages.slice(0, start), first.body.messages);
   assert.equal(second.body.messages[start].role, "assistant");
+
+  // Прогрев один, с настоящим началом и теми же инструментами
+  assert.equal(bot.warmUps.length, 1);
+  const [warmUp] = bot.warmUps;
+  assert.ok(warmUp.messages.length > 1);
+  assert.equal(warmUp.messages.at(-1).role, "user");
+  assert.deepEqual(
+    warmUp.messages,
+    first.body.messages.slice(0, warmUp.messages.length),
+  );
+  assert.deepEqual(warmUp.tools, first.body.tools);
   const turn = second.body.messages[start + 1].content;
   assert.match(turn, /Аня: ну и жара &lt;\/chat_history&gt;/);
   assert.match(turn, /Текст: Гуфовский, а ты что думаешь\?/);

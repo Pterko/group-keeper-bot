@@ -175,6 +175,8 @@ const MAX_LONG_ANSWER_TOKENS = 700;
 const MAX_DIGEST_TOKENS = 400;
 const MAX_DECISION_TOKENS = 16;
 const MAX_DESCRIPTION_LENGTH = 1500;
+const WARM_UP_PAUSE_MS = 10 * 60 * 1000;
+const WARM_UP_TIMEOUT_MS = 30_000;
 
 // Общие для всех запросов настройки генерации. presence_penalty назван явно:
 // у сервера для режима без рассуждений свой, 1,5, с ним ответы другие
@@ -190,6 +192,13 @@ const SAMPLING = {
 // остаётся, иначе сменилось бы самое его начало и модель перечитала бы весь диалог, но
 // вызов ни к чему не приведёт. none: списка нет вовсе, позвать нечего
 type ToolMode = "use" | "ignore" | "none";
+
+type GenerateOptions = {
+  tools?: ToolMode;
+  temperature?: number;
+  isLong?: boolean;
+  maxTokens?: number;
+};
 
 const COMMON_LATIN_WORDS = new Set(
   "wi fi wifi ok telegram usb pdf it pc tv dj vip youtube google iphone android windows linux mac git steam tiktok instagram whatsapp discord netflix ai gpt chatgpt cs dota gta ps xbox bmw mp km kg gb mb fps".split(
@@ -394,12 +403,65 @@ export class QwenDialogs {
 
   private readonly now: () => number;
 
+  // Начало разговора в последнем прогреве, в токенах. undefined: ещё не прогревали
+  private openingTokens?: number;
+
+  private needsWarmUp = false;
+
+  private warmedUpAt = Number.NEGATIVE_INFINITY;
+
   constructor(options: QwenOptions, now: () => number = Date.now) {
     this.options = options;
     this.now = now;
   }
 
   async ask(request: QwenRequest): Promise<QwenAnswer> {
+    const answer = await this.askAgainIfRejected(request);
+    this.warmUp();
+    return answer;
+  }
+
+  // Сервер модели запоминает разговор только целиком, а начало, общее для всех чатов, сам
+  // не выделяет: каждый новый чат ждал бы, пока оно прочитается заново. Посылаем одно начало,
+  // и дальше оно берётся из кеша. Нужно это после перезапуска модели или смены начала,
+  // поэтому шлём, только когда видим, что начало прочитано заново, и после ответа людям
+  private warmUp(): void {
+    const { opening } = this.options;
+    // Последний пример кончается ответом бота. Без него запрос выглядит как обычный вопрос
+    const end = opening.map(({ role }) => role).lastIndexOf("user") + 1;
+    if (
+      !this.needsWarmUp ||
+      end === 0 ||
+      this.now() - this.warmedUpAt < WARM_UP_PAUSE_MS
+    ) {
+      return;
+    }
+    this.needsWarmUp = false;
+    this.warmedUpAt = this.now();
+    postToQwen<QwenResponse>(
+      this.options,
+      this.buildBody(opening.slice(0, end), { maxTokens: 1 }),
+      undefined,
+      WARM_UP_TIMEOUT_MS,
+    )
+      .then(({ timings }) => {
+        this.openingTokens = (timings?.cache_n ?? 0) + (timings?.prompt_n ?? 0);
+      })
+      .catch(() => {
+        this.needsWarmUp = true; // ответы работают и так, попробуем после паузы
+      });
+  }
+
+  private noticeColdOpening({ timings }: QwenResponse): void {
+    if (
+      this.openingTokens === undefined ||
+      (timings?.cache_n ?? 0) < this.openingTokens * 0.9
+    ) {
+      this.needsWarmUp = true;
+    }
+  }
+
+  private async askAgainIfRejected(request: QwenRequest): Promise<QwenAnswer> {
     const dialog = this.recall(request.chatId);
     let hadPhotos = false;
     const watched: QwenRequest = {
@@ -456,7 +518,11 @@ export class QwenDialogs {
     try {
       const { text, calledTool } = await decision;
       // Уже тянется рисовать или открывать ссылку: значит, просят его
-      return calledTool || /^[^а-яё]*ответить/i.test(text);
+      const isExpected = calledTool || /^[^а-яё]*ответить/i.test(text);
+      if (!isExpected) {
+        this.warmUp(); // иначе прогреет ask, он пойдёт следом
+      }
+      return isExpected;
     } catch (error) {
       // Диалог не влез. Починить его умеет только ask, иначе бот молчал бы и дальше
       if (isRejected(error)) {
@@ -757,35 +823,22 @@ export class QwenDialogs {
     ];
   }
 
-  private async generate(
-    turns: QwenMessage[],
+  private buildBody(
+    messages: QwenMessage[],
     {
       tools: mode = "use",
       temperature = 0.45,
       isLong = false,
       maxTokens,
-    }: {
-      tools?: ToolMode;
-      temperature?: number;
-      isLong?: boolean;
-      maxTokens?: number;
-    } = {},
-  ): Promise<{
-    text: string;
-    drawing?: QwenDrawing;
-    link?: string;
-    chat?: QwenChatWish;
-    calledTool: boolean;
-    data: QwenResponse;
-  }> {
+    }: GenerateOptions,
+  ): object {
     const { drawingTool, linkTool, chatTool } = this.options;
     const tools = [drawingTool, linkTool, chatTool].filter(Boolean);
     const mayCall = mode === "use";
     const think = Boolean(this.options.think) && mayCall;
     const answerTokens = isLong ? MAX_LONG_ANSWER_TOKENS : MAX_ANSWER_TOKENS;
-    const startedAt = Date.now();
-    const data = await postToQwen<QwenResponse>(this.options, {
-      messages: [...this.options.opening, ...turns],
+    return {
+      messages,
       stream: false,
       cache_prompt: true,
       max_tokens:
@@ -804,7 +857,32 @@ export class QwenDialogs {
             parallel_tool_calls: false,
           }
         : {}),
-    }).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
+    };
+  }
+
+  private async generate(
+    turns: QwenMessage[],
+    options: GenerateOptions = {},
+  ): Promise<{
+    text: string;
+    drawing?: QwenDrawing;
+    link?: string;
+    chat?: QwenChatWish;
+    calledTool: boolean;
+    data: QwenResponse;
+  }> {
+    const { drawingTool, linkTool, chatTool } = this.options;
+    const { tools: mode = "use", isLong = false } = options;
+    const mayCall = mode === "use";
+    const startedAt = Date.now();
+    const data = await postToQwen<QwenResponse>(
+      this.options,
+      this.buildBody([...this.options.opening, ...turns], options),
+    ).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
+    // Без инструментов начало другое, по нему о кеше не судим
+    if (mode !== "none") {
+      this.noticeColdOpening(data);
+    }
     const [choice] = data.choices ?? [];
     const content = choice?.message?.content ?? "";
     const calls = choice?.message?.tool_calls ?? [];
