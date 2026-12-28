@@ -6,6 +6,7 @@ import { gzip } from "node:zlib";
 import fastify from "fastify";
 import type { mongo } from "mongoose";
 import {
+  EDIT_LIMITS,
   FREE_PICTURES,
   PICTURE_LIMITS,
 } from "#root/bot/helpers/picture-quota.js";
@@ -35,6 +36,7 @@ const REQUEST_FIELDS = [
   "linkProblem",
   "retried",
   "picture",
+  "cloudflare",
   "cachedTokens",
   "promptTokens",
   "completionTokens",
@@ -156,7 +158,11 @@ export async function createDashboard(
       );
       const body = JSON.stringify({
         now,
-        limits: { ...PICTURE_LIMITS, free: FREE_PICTURES },
+        limits: {
+          ...PICTURE_LIMITS,
+          edits: EDIT_LIMITS.bot,
+          free: FREE_PICTURES,
+        },
         bots: Object.fromEntries(entries),
       });
       void reply.type("application/json; charset=utf-8");

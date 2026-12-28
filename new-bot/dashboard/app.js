@@ -32,6 +32,7 @@ const DRAW = {
   person: "лимит человека",
   chat: "лимит чата",
   bot: "общий лимит",
+  edits: "лимит правок фото",
   noPhoto: "непонятно, какое фото",
   refused: "отказ Cloudflare",
   failed: "сбой Cloudflare",
@@ -48,7 +49,7 @@ const LINK = {
 const BOTS = { prod: "Прод", dev: "Dev" };
 let NOW = Date.now() + MSK,
   DAY0 = NOW - (NOW % D),
-  LIMIT = { bot: 0, chat: 0, person: 0, free: 0 },
+  LIMIT = { bot: 0, chat: 0, person: 0, edits: 0, free: 0 },
   DATA = {};
 const picDay = (t) => Math.floor((t - 3 * H) / D); // лимиты сбрасываются в 03:00 по Москве
 const at = (v) => (v == null ? null : new Date(v).getTime() + MSK);
@@ -80,7 +81,8 @@ function convert(r) {
     down: r.fail === "unreachable" || r.fail === "timeout",
     issue,
     missed: !!(r.drawProblem || r.linkProblem),
-    pic: !!r.picture,
+    pic: r.picture ? (r.kind === "edit" ? "edit" : "new") : null,
+    cloud: !!r.picture && (r.kind === "edit" || !!r.cloudflare),
     read: r.readMs,
     write: r.writeMs,
     tps: r.writeMs ? ((r.completionTokens ?? 0) / r.writeMs) * S : null,
@@ -760,24 +762,25 @@ function now() {
     down = !lost && state?.down,
     slow = !lost && (waiting > 2 || oldest > 6e4),
     notes = [];
-  const pics = done.filter((x) => x.pic && picDay(x.t) === picDay(NOW)).length,
-    refused = done.filter(
-      (x) => x.issue?.includes("лимит") && picDay(x.t) === picDay(NOW),
-    ).length;
+  const today = done.filter((x) => picDay(x.t) === picDay(NOW)),
+    refused = today.filter((x) => x.issue?.includes("лимит")).length;
   if (slow)
     notes.push([
       "warn",
       `${many(waiting, "вопрос ждёт", "вопроса ждут", "вопросов ждут")} ответа, первый уже ${oldest < 6e4 ? "меньше минуты" : many(Math.floor(oldest / 6e4), "минуту", "минуты", "минут")}`,
     ]);
-  if (pics >= LIMIT.bot * 0.9)
+  for (const [pic, title, max] of [
+    ["new", "Новые картинки", LIMIT.bot],
+    ["edit", "Правки фото", LIMIT.edits],
+  ]) {
+    const n = today.filter((x) => x.pic === pic).length;
+    if (n >= max * 0.9)
+      notes.push(["warn", `${title}: ${n} из ${max}, лимит сбросится в 03:00`]);
+  }
+  if (refused)
     notes.push([
       "warn",
-      `Картинки: нарисовано ${pics} из ${LIMIT.bot}, лимит сбросится в 03:00`,
-    ]);
-  else if (refused)
-    notes.push([
-      "warn",
-      `Картинки: ${many(refused, "отказ", "отказа", "отказов")} из-за лимита человека или чата`,
+      `Картинки: ${many(refused, "отказ", "отказа", "отказов")} из-за лимита`,
     ]);
   for (const o of out.slice(-2))
     notes.push([
@@ -1248,8 +1251,8 @@ function render() {
       ),
   );
   // лимиты картинок: сутки с 03:00, фильтры не действуют
-  const pics = (x) => x.pic && picDay(x.t) === picDay(NOW),
-    pt = all.filter(pics),
+  const today = (pic) => (x) => x.pic === pic && picDay(x.t) === picDay(NOW),
+    pt = all.filter(today("new")),
     topOf = (k) =>
       Object.entries(
         pt
@@ -1279,7 +1282,7 @@ function render() {
       const c = topOf("chat"),
         u = topOf("user");
       p.append(
-        meter("Все вместе", pt.length, LIMIT.bot),
+        meter("Новые картинки, все вместе", pt.length, LIMIT.bot),
         meter(
           "Больше всех из чатов" + (c ? ": " + nameOf("chat", c[0]) : ""),
           c?.[1] ?? 0,
@@ -1291,8 +1294,13 @@ function render() {
           LIMIT.person,
         ),
         meter(
-          "Бесплатно в Cloudflare, прод и dev, примерно",
-          both.filter(pics).length,
+          "Правки фото, все вместе",
+          all.filter(today("edit")).length,
+          LIMIT.edits,
+        ),
+        meter(
+          "Рисовал Cloudflare, прод и dev, бесплатно примерно",
+          both.filter((x) => x.cloud && picDay(x.t) === picDay(NOW)).length,
           LIMIT.free,
         ),
       );

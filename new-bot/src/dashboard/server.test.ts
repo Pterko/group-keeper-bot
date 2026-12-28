@@ -86,7 +86,8 @@ test("one broken database does not hide the other, texts are never read", async 
   const { bots, limits } = response.json();
   assert.deepEqual(bots.prod, { failed: true });
   assert.deepEqual(bots.dev.records, [{ chatId: 7 }]);
-  assert.equal(limits.bot, 80);
+  assert.equal(limits.bot, 180);
+  assert.equal(limits.edits, 80);
   assert.deepEqual([...new Set(asked.map(({ name }) => name))].sort(), [
     "botStarts",
     "llmRequests",

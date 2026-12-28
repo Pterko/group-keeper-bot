@@ -523,6 +523,7 @@ async function draw(
   text: string;
   result: string;
   picture?: Buffer;
+  isFromCloudflare?: boolean;
   problem?: DrawingProblem;
 }> {
   const userId = ctx.message!.from.id;
@@ -531,13 +532,14 @@ async function draw(
     if (drawing.editPhoto && !lastPicture) {
       throw new DrawingError("noPhoto", "nothing to edit");
     }
-    await pictureLimits.check(userId, chatId);
+    await pictureLimits.check(userId, chatId, drawing.editPhoto);
     void ctx.replyWithChatAction("upload_photo").catch(() => undefined);
     const account = {
       accountId: config.CF_ACCOUNT_ID,
       token: config.CF_AI_TOKEN,
     };
     const { description, format } = drawing;
+    let isFromCloudflare = drawing.editPhoto || !homePainter;
     const picture = drawing.editPhoto
       ? await drawPicture(account, description, format, lastPicture)
       : await drawNewPicture(
@@ -545,15 +547,20 @@ async function draw(
           account,
           description,
           format,
-          (reason) => ctx.logger.warn({ msg: "home drawing failed", reason }),
+          (reason) => {
+            isFromCloudflare = true;
+            ctx.logger.warn({ msg: "home drawing failed", reason });
+          },
         );
     // Картинка уже есть: из-за сбоя счётчика её не выбрасываем
-    await pictureLimits.spend(userId, chatId).catch((error) =>
-      ctx.logger.error({
-        msg: "llama picture counter failed",
-        error: error instanceof Error ? error.message : "unknown",
-      }),
-    );
+    await pictureLimits
+      .spend(userId, chatId, drawing.editPhoto)
+      .catch((error) =>
+        ctx.logger.error({
+          msg: "llama picture counter failed",
+          error: error instanceof Error ? error.message : "unknown",
+        }),
+      );
     newrelic.incrementMetric("features/llama/pictures", 1);
     return {
       text: trimAnswer(drawing.caption, undefined, MAX_QWEN_ANSWER_LENGTH),
@@ -561,6 +568,7 @@ async function draw(
         ? "Фото изменено и отправлено в чат."
         : "Картинка нарисована и отправлена в чат.",
       picture,
+      isFromCloudflare,
     };
   } catch (error) {
     const problem = error instanceof DrawingError ? error.problem : "failed";
@@ -839,6 +847,7 @@ async function generateWithQwen(
       readMs: toMs(answer.promptTokens, answer.promptTps),
       writeMs: toMs(answer.completionTokens, answer.generationTps),
       drawProblem: drawn?.problem,
+      cloudflare: drawn?.isFromCloudflare,
       linkProblem,
       retried: answer.retried,
       newDialog: answer.isNewDialog,

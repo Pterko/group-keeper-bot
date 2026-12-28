@@ -61,6 +61,7 @@ export type LlmRecord = {
   linkProblem?: string;
   retried?: boolean;
   picture?: boolean;
+  cloudflare?: boolean;
   model?: string;
   cachedTokens?: number;
   promptTokens?: number;

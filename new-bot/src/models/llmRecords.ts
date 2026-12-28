@@ -20,6 +20,7 @@ const requestSchema = new mongoose.Schema(
     linkProblem: String,
     retried: Boolean,
     picture: Boolean, // картинка нарисована и потрачена из лимита
+    cloudflare: Boolean, // её рисовал Cloudflare: правка фото или сбой дома
     model: String,
     cachedTokens: Number,
     promptTokens: Number,

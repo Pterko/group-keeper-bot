@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createCanvas, loadImage } from "canvas";
 import axios, { AxiosError, type AxiosResponse } from "axios";
 import { DrawingError, drawPicture, preparePhoto } from "./drawing.js";
-import { PICTURE_LIMITS } from "./picture-quota.js";
+import { EDIT_LIMITS, PICTURE_LIMITS } from "./picture-quota.js";
 import { PictureLimits } from "./picture-limits.js";
 
 const account = { accountId: "acc", token: "cf-secret" };
@@ -77,7 +77,7 @@ test("a photo to edit is shrunk below 512 px and keeps its proportions", async (
 
 test("drawPicture explains failures without the key", async (t) => {
   for (const [status, problem, message] of [
-    [429, "bot", "limit"],
+    [429, "failed", "limit"],
     [400, "refused", "Input prompt contains NSFW content"],
     [400, "failed", "Invalid image size"],
     [500, "failed", "oops"],
@@ -140,6 +140,19 @@ test("a flagged new picture is drawn once more, asking for a decent one", async 
   }
 });
 
+test("an edit over the free Cloudflare quota is not the end of new pictures", async (t) => {
+  t.mock.method(axios, "post", async () => {
+    throw new AxiosError("bad", "ERR", undefined, undefined, {
+      status: 429,
+      data: {},
+    } as AxiosResponse);
+  });
+  await assert.rejects(
+    drawPicture(account, "колпак", "square", photo(400, 300)),
+    { problem: "edits" },
+  );
+});
+
 test("PictureLimits counts people, chats and the whole bot for one UTC day", async () => {
   const counts = new Map<string, number>();
   let now = Date.UTC(2026, 11, 24, 23, 59);
@@ -152,29 +165,50 @@ test("PictureLimits counts people, chats and the whole bot for one UTC day", asy
     },
     () => now,
   );
-  const spend = async (times: number, user: number, chat: number) => {
+  const spend = async (
+    times: number,
+    user: number,
+    chat: number,
+    isEdit = false,
+  ) => {
     for (let index = 0; index < times; index += 1) {
       // eslint-disable-next-line no-await-in-loop
-      await limits.check(user, chat);
+      await limits.check(user, chat, isEdit);
       // eslint-disable-next-line no-await-in-loop
-      await limits.spend(user, chat);
+      await limits.spend(user, chat, isEdit);
     }
   };
   const blocked = (user: number, chat: number, problem: string) =>
-    assert.rejects(limits.check(user, chat), { problem });
+    assert.rejects(limits.check(user, chat, problem === "edits"), { problem });
 
-  assert.equal(PICTURE_LIMITS.person, 10);
-  await spend(10, 1, 1);
+  assert.deepEqual(PICTURE_LIMITS, { person: 30, chat: 80, bot: 180 });
+  await spend(30, 1, 1);
   await blocked(1, 1, "person");
   await blocked(1, 2, "person");
-  await spend(10, 2, 1);
-  await spend(10, 3, 1);
+  await spend(30, 2, 1);
+  await spend(20, 3, 1);
   await blocked(4, 1, "chat");
+  for (const user of [11, 12, 13]) {
+    // eslint-disable-next-line no-await-in-loop
+    await spend(30, user, user);
+  }
+  await spend(10, 14, 14);
+  await blocked(20, 20, "bot");
+
+  // Правки считаются отдельно, со своими числами
+  assert.deepEqual(EDIT_LIMITS, { person: 10, chat: 30, bot: 80 });
+  await spend(10, 1, 1, true);
+  await blocked(1, 2, "edits");
+  await spend(10, 2, 1, true);
+  await spend(10, 3, 1, true);
+  await blocked(4, 1, "edits");
   for (const user of [11, 12, 13, 14, 15]) {
     // eslint-disable-next-line no-await-in-loop
-    await spend(10, user, user);
+    await spend(10, user, user, true);
   }
-  await blocked(20, 20, "bot");
+  await blocked(20, 20, "edits");
+
   now += 60_000;
-  await limits.check(1, 1);
+  await limits.check(1, 1, false);
+  await limits.check(1, 1, true);
 });
