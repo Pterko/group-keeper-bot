@@ -53,6 +53,22 @@ const PERIODS = new Map([
 
 export type QwenChatWish = { period: string; hours?: number; topic?: string };
 
+// Просьба модели запомнить, исправить или забыть. Аргументы могут быть неполными: что с
+// ними делать, решает программа
+export type QwenMemoryWish = {
+  action: string; // запомнить, исправить, забыть или пусто, если не разобрать
+  number?: number; // какую заметку
+  text: string;
+  reply: string; // что бот скажет в чат
+};
+
+// Что чат просил запомнить. version меняется с каждой правкой списка
+export type QwenMemory = {
+  version: number;
+  start: string; // для начала разговора, пусто, если помнить нечего
+  update: string; // когда список изменился посреди разговора
+};
+
 // Что модель хочет прочитать и чем это откроет
 type Reading = {
   tool?: QwenTool;
@@ -77,6 +93,17 @@ type QwenResponse = {
   };
 };
 
+// Один ответ модели, уже разобранный
+type QwenGenerated = {
+  text: string;
+  drawing?: QwenDrawing;
+  link?: string;
+  chat?: QwenChatWish;
+  memory?: QwenMemoryWish;
+  calledTool: boolean;
+  data: QwenResponse;
+};
+
 export type QwenOptions = QwenServer & {
   // Начало разговора: характер бота и примеры. Не меняется, поэтому модель держит его в кеше.
   opening: QwenMessage[];
@@ -88,6 +115,8 @@ export type QwenOptions = QwenServer & {
   linkTool?: QwenTool;
   // Инструмент чтения прошлой переписки. Без него модель её не пересказывает
   chatTool?: QwenTool;
+  // Инструмент долгой памяти. Без него модель помнит только разговор
+  memoryTool?: QwenTool;
   // Короткое рассуждение перед ответом: точнее выбирает инструмент, но может быть медленнее
   think?: boolean;
   // Сколько миллисекунд занял один запрос к модели, даже неудачный
@@ -107,6 +136,8 @@ export type QwenRequest = {
   readChat?: (wish: QwenChatWish) => Promise<QwenLinkResult>;
   // Что бот помнит о чате: с этого начинается новый или обрезанный диалог
   loadNotes?: () => Promise<string>;
+  // Что просили запомнить надолго. undefined: узнать не вышло, попробуем в следующий раз
+  loadMemory?: () => Promise<QwenMemory | undefined>;
   // Реплика для модели: сообщения чата после afterId и сам вопрос. 0 значит «диалога ещё нет».
   // latestPhotoId: последнее фото, которое модель уже видит в диалоге, второй раз не нужно
   buildTurn: (
@@ -122,9 +153,17 @@ export type QwenRequest = {
   }>;
 };
 
+// Чем кончилось то, о чём просила модель
+type QwenDone = {
+  result: string;
+  picture?: string;
+  memoryVersion?: number; // версия списка после правки, если она была
+};
+
 export type QwenAnswer = {
   text: string;
   drawing?: QwenDrawing;
+  memory?: QwenMemoryWish;
   lastPicture?: string; // фото, которое просят изменить, data URL
   photos: number;
   finishReason?: string;
@@ -138,12 +177,15 @@ export type QwenAnswer = {
   completionTokens: number;
   generationTps: number;
   // Вызвать, когда ответ отправлен в чат: дописывает его в диалог.
-  // drawn: что вышло с рисованием, если модель просила нарисовать.
+  // done: что вышло, если модель просила нарисовать или запомнить.
   // Возвращает true, если старая половина диалога забыта
-  remember: (
-    sentText: string,
-    drawn?: { result: string; picture?: string },
-  ) => boolean;
+  remember: (sentText: string, done?: QwenDone) => boolean;
+};
+
+// Что модель знает о долгой памяти чата
+type SeenMemory = {
+  start: string; // список в начале разговора. Не меняется, иначе всё после него читалось бы заново
+  version?: number; // какую версию списка модель видела последней
 };
 
 // Вопрос, ответ и всё, что между ними: режется только целиком
@@ -158,6 +200,7 @@ type Dialog = {
   lastPicture?: string; // последнее фото или рисунок бота: его и правим
   lastMessageId: number;
   usedAt: number;
+  memory?: SeenMemory;
   needsNotes?: boolean; // начало забыто, в новое нужно вписать, что было раньше
   clearedAt?: number; // сообщение, которым попросили забыть разговор
   anyLanguage: boolean; // последний вопрос допускал другой язык
@@ -175,6 +218,8 @@ const MAX_LONG_ANSWER_TOKENS = 700;
 const MAX_DIGEST_TOKENS = 400;
 const MAX_DECISION_TOKENS = 16;
 const MAX_DESCRIPTION_LENGTH = 1500;
+const WARM_UP_PAUSE_MS = 10 * 60 * 1000;
+const WARM_UP_TIMEOUT_MS = 30_000;
 
 // Общие для всех запросов настройки генерации. presence_penalty назван явно:
 // у сервера для режима без рассуждений свой, 1,5, с ним ответы другие
@@ -190,6 +235,13 @@ const SAMPLING = {
 // остаётся, иначе сменилось бы самое его начало и модель перечитала бы весь диалог, но
 // вызов ни к чему не приведёт. none: списка нет вовсе, позвать нечего
 type ToolMode = "use" | "ignore" | "none";
+
+type GenerateOptions = {
+  tools?: ToolMode;
+  temperature?: number;
+  isLong?: boolean;
+  maxTokens?: number;
+};
 
 const COMMON_LATIN_WORDS = new Set(
   "wi fi wifi ok telegram usb pdf it pc tv dj vip youtube google iphone android windows linux mac git steam tiktok instagram whatsapp discord netflix ai gpt chatgpt cs dota gta ps xbox bmw mp km kg gb mb fps".split(
@@ -243,6 +295,31 @@ export function wantsOtherLanguage(question: string): boolean {
 function rewriteInRussian(foreignWords: string[]): string {
   const words = foreignWords.slice(0, 10).join(", ");
   return `Напиши свой последний ответ ещё раз, но целиком по-русски, без слов: ${words}. Смысл и тон те же. Пришли только сам ответ.`;
+}
+
+// «Записал» без вызова инструмента: на деле ничего не изменилось. Это слова самой модели, и
+// по ним только переспрашиваем её, о чём просили
+const CLAIMS_TO_REMEMBER =
+  /(?:^|[^а-яё])(?:записал|записано|запомнил|запишу|запомню|зафиксировал|забыл|убрал|удалил|вычеркнул|ст[её]р|исправил|поправил|обновил)(?![а-яё])/i;
+
+const MEMORY_WANTED_QUESTION = `Не отвечай автору последнего <target_message>, а реши, просит ли он тебя прямо сейчас запомнить, исправить или забыть что-то конкретное.
+да: он даёт тебе такое поручение.
+нет: он спрашивает, что ты помнишь или записал, шутит, говорит оборотом вроде «да забудь, проехали», просит о другом или просто разговаривает.
+Напиши одно слово: да или нет.`;
+
+// Дописывает вопрос в конец последней реплики: всё до него модель возьмёт из кеша
+function withQuestion(turns: QwenMessage[], question: string): QwenMessage[] {
+  const { content = "", ...last } = turns.at(-1) ?? { role: "user" as const };
+  return [
+    ...turns.slice(0, -1),
+    {
+      ...last,
+      content:
+        typeof content === "string"
+          ? `${content}\n\n${question}`
+          : [...content, { type: "text", text: question }],
+    },
+  ];
 }
 
 function textOf({ content }: QwenMessage): string {
@@ -349,6 +426,42 @@ function parseDrawing(
   }
 }
 
+const MEMORY_ACTIONS = ["запомнить", "исправить", "забыть"];
+
+const trimmed = (value: unknown) =>
+  typeof value === "string" ? value.trim() : "";
+
+// Позвала и ошиблась в аргументах: всё равно считается просьбой. Иначе бот ответил бы
+// обычными словами «запомнил», ничего не записав
+function parseMemory(
+  calls: Partial<QwenToolCall>[] | undefined,
+  tool?: QwenTool,
+): QwenMemoryWish | undefined {
+  const call = calls?.find(
+    (candidate) => candidate.function?.name === tool?.function.name,
+  );
+  if (!tool || !call?.function) {
+    return undefined;
+  }
+  let given: Record<string, unknown> = {};
+  try {
+    given = JSON.parse(call.function.arguments) ?? {};
+  } catch {
+    // останется пустая просьба
+  }
+  // «№7», «7» и 7 значат одно и то же
+  const action = trimmed(given.action).toLowerCase();
+  const [digits] = /\d{1,9}/.exec(String(given.number ?? "")) ?? [];
+  return {
+    // «запомни» вместо «запомнить» тоже годится, непонятное становится пустым
+    action:
+      MEMORY_ACTIONS.find((name) => action.startsWith(name.slice(0, 4))) ?? "",
+    ...(digits ? { number: Number(digits) } : {}),
+    text: trimmed(given.text).slice(0, MAX_DESCRIPTION_LENGTH),
+    reply: trimmed(given.reply),
+  };
+}
+
 // 400 отвечает модель, 413 шлюз перед ней, когда фото в диалоге накопилось слишком много
 function isRejected(error: unknown): boolean {
   return (
@@ -394,12 +507,65 @@ export class QwenDialogs {
 
   private readonly now: () => number;
 
+  // Начало разговора в последнем прогреве, в токенах. undefined: ещё не прогревали
+  private openingTokens?: number;
+
+  private needsWarmUp = false;
+
+  private warmedUpAt = Number.NEGATIVE_INFINITY;
+
   constructor(options: QwenOptions, now: () => number = Date.now) {
     this.options = options;
     this.now = now;
   }
 
   async ask(request: QwenRequest): Promise<QwenAnswer> {
+    const answer = await this.askAgainIfRejected(request);
+    this.warmUp();
+    return answer;
+  }
+
+  // Сервер модели запоминает разговор только целиком, а начало, общее для всех чатов, сам
+  // не выделяет: каждый новый чат ждал бы, пока оно прочитается заново. Посылаем одно начало,
+  // и дальше оно берётся из кеша. Нужно это после перезапуска модели или смены начала,
+  // поэтому шлём, только когда видим, что начало прочитано заново, и после ответа людям
+  private warmUp(): void {
+    const { opening } = this.options;
+    // Последний пример кончается ответом бота. Без него запрос выглядит как обычный вопрос
+    const end = opening.map(({ role }) => role).lastIndexOf("user") + 1;
+    if (
+      !this.needsWarmUp ||
+      end === 0 ||
+      this.now() - this.warmedUpAt < WARM_UP_PAUSE_MS
+    ) {
+      return;
+    }
+    this.needsWarmUp = false;
+    this.warmedUpAt = this.now();
+    postToQwen<QwenResponse>(
+      this.options,
+      this.buildBody(opening.slice(0, end), { maxTokens: 1 }),
+      undefined,
+      WARM_UP_TIMEOUT_MS,
+    )
+      .then(({ timings }) => {
+        this.openingTokens = (timings?.cache_n ?? 0) + (timings?.prompt_n ?? 0);
+      })
+      .catch(() => {
+        this.needsWarmUp = true; // ответы работают и так, попробуем после паузы
+      });
+  }
+
+  private noticeColdOpening({ timings }: QwenResponse): void {
+    if (
+      this.openingTokens === undefined ||
+      (timings?.cache_n ?? 0) < this.openingTokens * 0.9
+    ) {
+      this.needsWarmUp = true;
+    }
+  }
+
+  private async askAgainIfRejected(request: QwenRequest): Promise<QwenAnswer> {
     const dialog = this.recall(request.chatId);
     let hadPhotos = false;
     const watched: QwenRequest = {
@@ -437,26 +603,15 @@ export class QwenDialogs {
     request: QwenRequest,
     question: string,
   ): Promise<boolean> {
-    const dialog = this.recall(request.chatId);
-    const { message, exchanges } = await QwenDialogs.nextTurn(request, dialog);
-    const { content } = message;
-    const decision = this.generate(
-      [
-        ...exchanges.flatMap(({ messages }) => messages),
-        {
-          role: "user",
-          content:
-            typeof content === "string"
-              ? `${content}\n\n${question}`
-              : [...content, { type: "text", text: question }],
-        },
-      ],
-      { tools: "ignore", temperature: 0, maxTokens: MAX_DECISION_TOKENS },
-    );
+    const turns = await this.turnsWithQuestion(request, question);
     try {
-      const { text, calledTool } = await decision;
+      const { text, calledTool } = await this.decide(turns);
       // Уже тянется рисовать или открывать ссылку: значит, просят его
-      return calledTool || /^[^а-яё]*ответить/i.test(text);
+      const isExpected = calledTool || /^[^а-яё]*ответить/i.test(text);
+      if (!isExpected) {
+        this.warmUp(); // иначе прогреет ask, он пойдёт следом
+      }
+      return isExpected;
     } catch (error) {
       // Диалог не влез. Починить его умеет только ask, иначе бот молчал бы и дальше
       if (isRejected(error)) {
@@ -464,6 +619,42 @@ export class QwenDialogs {
       }
       throw error;
     }
+  }
+
+  // Точно ли автор просит то, что модель собралась сделать. Всё, кроме одного слова «да», значит нет
+  async isConfirmed(request: QwenRequest, question: string): Promise<boolean> {
+    return this.saysYes(await this.turnsWithQuestion(request, question));
+  }
+
+  private async saysYes(turns: QwenMessage[]): Promise<boolean> {
+    let decision = await this.decide(turns);
+    if (decision.calledTool) {
+      // Снова позвала инструмент вместо ответа: без них он дольше, зато будет словом
+      decision = await this.decide(turns, "none");
+    }
+    return /^[^а-яё]*да[^а-яё]*$/i.test(decision.text);
+  }
+
+  private decide(turns: QwenMessage[], tools: "ignore" | "none" = "ignore") {
+    return this.generate(turns, {
+      tools,
+      temperature: 0,
+      maxTokens: MAX_DECISION_TOKENS,
+    });
+  }
+
+  private async turnsWithQuestion(
+    request: QwenRequest,
+    question: string,
+  ): Promise<QwenMessage[]> {
+    const { message, start, exchanges } = await QwenDialogs.nextTurn(
+      request,
+      this.recall(request.chatId),
+    );
+    return withQuestion(
+      [...start, ...exchanges.flatMap(({ messages }) => messages), message],
+      question,
+    );
   }
 
   private static async nextTurn(
@@ -490,6 +681,11 @@ export class QwenDialogs {
         links: [],
       });
     }
+    const { seen, update } = QwenDialogs.lookAtMemory(
+      await request.loadMemory?.(),
+      dialog,
+    );
+    const text = update ? `${update}\n\n${turn.text}` : turn.text;
     const message: QwenMessage = {
       role: "user",
       content:
@@ -499,11 +695,38 @@ export class QwenDialogs {
                 type: "image_url" as const,
                 image_url: { url: dataUrl },
               })),
-              { type: "text" as const, text: turn.text },
+              { type: "text" as const, text },
             ]
-          : turn.text,
+          : text,
     };
-    return { ...turn, message, exchanges };
+    const start: QwenMessage[] = seen.start
+      ? [
+          { role: "user", content: seen.start },
+          { role: "assistant", content: "Помню." },
+        ]
+      : [];
+    return { ...turn, message, start, exchanges, seen };
+  }
+
+  // Список заметок стоит в начале разговора и до его конца не меняется. Изменился в базе:
+  // новый список приходит вместе с вопросом, это дешевле, чем перечитать весь разговор
+  private static lookAtMemory(
+    memory?: QwenMemory,
+    dialog?: Dialog,
+  ): { seen: SeenMemory; update?: string } {
+    const seen = dialog?.memory ?? { start: "" };
+    if (!memory) {
+      return { seen };
+    }
+    const { version, start, update } = memory;
+    if (!dialog || dialog.exchanges.length === 0) {
+      return { seen: { start, version } };
+    }
+    return {
+      seen: { start: dialog.needsNotes ? start : seen.start, version },
+      // Начало обрезанного разговора свежее, но в оставшейся половине мог быть прежний список
+      update: version === (seen.version ?? 0) ? undefined : update,
+    };
   }
 
   // Забыть разговор: дальше бот видит только то, что написано после этой просьбы
@@ -533,18 +756,27 @@ export class QwenDialogs {
   ): Promise<QwenAnswer> {
     const {
       message: question,
+      start,
       exchanges,
+      seen,
       photos,
       links = [],
       unsurePhoto,
     } = await QwenDialogs.nextTurn(request, dialog, withoutPhotos);
-    const turns = [...exchanges.flatMap(({ messages }) => messages), question];
+    const turns = [
+      ...start,
+      ...exchanges.flatMap(({ messages }) => messages),
+      question,
+    ];
 
     let response = await this.generate(turns);
-    const wantsTool = response.drawing ?? response.link ?? response.chat;
+    const wantsTool =
+      response.drawing ?? response.link ?? response.chat ?? response.memory;
     if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
       response = await this.generate(turns, { tools: "none" });
+    } else if (!wantsTool && request.mayUseTools) {
+      response = await this.saveIfPromised(turns, response);
     }
 
     let asked = turns;
@@ -581,7 +813,7 @@ export class QwenDialogs {
         (word) => !byPage || !/^\p{Script=Latin}+$/u.test(word),
       );
     const foreignWords =
-      response.drawing || anyLanguage || dialog?.anyLanguage
+      response.drawing || response.memory || anyLanguage || dialog?.anyLanguage
         ? []
         : foreignIn(response.text);
     let retried = false;
@@ -601,13 +833,14 @@ export class QwenDialogs {
       }
     }
 
-    const { data, text, drawing } = response;
+    const { data, text, drawing, memory } = response;
     const lastPicture = unsurePhoto
       ? undefined
       : photos.at(-1)?.dataUrl ?? dialog?.lastPicture;
     return {
       text,
       drawing,
+      memory,
       lastPicture,
       photos: photos.length,
       finishReason: data.choices?.[0]?.finish_reason,
@@ -620,10 +853,16 @@ export class QwenDialogs {
       promptTps: data.timings?.prompt_per_second ?? 0,
       completionTokens: data.timings?.predicted_n ?? 0,
       generationTps: data.timings?.predicted_per_second ?? 0,
-      remember: (sentText, drawn) =>
+      remember: (sentText, done) =>
         this.remember(
           request,
           dialog?.clearedAt,
+          // Свою правку модель видит и так. Но если список успел поменять кто-то ещё, версия
+          // уйдёт дальше чем на шаг, и в следующий раз он придёт целиком
+          done?.memoryVersion !== undefined &&
+            done.memoryVersion === (seen.version ?? Number.NaN) + 1
+            ? { ...seen, version: done.memoryVersion }
+            : seen,
           [
             ...exchanges,
             {
@@ -640,7 +879,16 @@ export class QwenDialogs {
                         format: drawing.format,
                         caption: drawing.caption,
                       },
-                      drawn?.result ?? "Готово.",
+                      done?.result ?? "Готово.",
+                    )
+                  : []),
+                // Непонятый вызов не показываем: модель повторила бы его
+                ...(memory?.action
+                  ? QwenDialogs.toolMessages(
+                      request.messageId,
+                      this.options.memoryTool,
+                      memory,
+                      done?.result ?? "Готово.",
                     )
                   : []),
                 { role: "assistant", content: sentText },
@@ -649,16 +897,43 @@ export class QwenDialogs {
               // приложит это фото заново
               photoIds: [
                 ...photos.map(({ id }) => id),
-                ...(drawn?.picture ? [`drawn${request.messageId}`] : []),
+                ...(done?.picture ? [`drawn${request.messageId}`] : []),
               ],
               links,
             },
           ],
           dialogTokens,
           anyLanguage,
-          drawn?.picture ?? lastPicture,
+          done?.picture ?? lastPicture,
         ),
     };
+  }
+
+  // Говорит, что записала, а сама не записала. Просили: даём ещё одну попытку, а не выйдет,
+  // пустая просьба заставит программу честно сказать, что она не поняла
+  private async saveIfPromised(
+    turns: QwenMessage[],
+    first: QwenGenerated,
+  ): Promise<QwenGenerated> {
+    const { memoryTool } = this.options;
+    if (!memoryTool || !CLAIMS_TO_REMEMBER.test(first.text)) {
+      return first;
+    }
+    const isWanted = await this.saysYes(
+      withQuestion(turns, MEMORY_WANTED_QUESTION),
+    ).catch(() => false);
+    if (!isWanted) {
+      return first;
+    }
+    const second = await this.generate(
+      withQuestion(
+        turns,
+        `Автор просит запомнить, исправить или забыть. Вызови ${memoryTool.function.name}.`,
+      ),
+    ).catch(() => {});
+    return second?.memory
+      ? second
+      : { ...first, memory: { action: "", text: "", reply: "" } };
   }
 
   private async read(
@@ -757,35 +1032,22 @@ export class QwenDialogs {
     ];
   }
 
-  private async generate(
-    turns: QwenMessage[],
+  private buildBody(
+    messages: QwenMessage[],
     {
       tools: mode = "use",
       temperature = 0.45,
       isLong = false,
       maxTokens,
-    }: {
-      tools?: ToolMode;
-      temperature?: number;
-      isLong?: boolean;
-      maxTokens?: number;
-    } = {},
-  ): Promise<{
-    text: string;
-    drawing?: QwenDrawing;
-    link?: string;
-    chat?: QwenChatWish;
-    calledTool: boolean;
-    data: QwenResponse;
-  }> {
-    const { drawingTool, linkTool, chatTool } = this.options;
-    const tools = [drawingTool, linkTool, chatTool].filter(Boolean);
+    }: GenerateOptions,
+  ): object {
+    const { drawingTool, linkTool, chatTool, memoryTool } = this.options;
+    const tools = [drawingTool, linkTool, chatTool, memoryTool].filter(Boolean);
     const mayCall = mode === "use";
     const think = Boolean(this.options.think) && mayCall;
     const answerTokens = isLong ? MAX_LONG_ANSWER_TOKENS : MAX_ANSWER_TOKENS;
-    const startedAt = Date.now();
-    const data = await postToQwen<QwenResponse>(this.options, {
-      messages: [...this.options.opening, ...turns],
+    return {
+      messages,
       stream: false,
       cache_prompt: true,
       max_tokens:
@@ -804,7 +1066,25 @@ export class QwenDialogs {
             parallel_tool_calls: false,
           }
         : {}),
-    }).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
+    };
+  }
+
+  private async generate(
+    turns: QwenMessage[],
+    options: GenerateOptions = {},
+  ): Promise<QwenGenerated> {
+    const { drawingTool, linkTool, chatTool, memoryTool } = this.options;
+    const { tools: mode = "use", isLong = false } = options;
+    const mayCall = mode === "use";
+    const startedAt = Date.now();
+    const data = await postToQwen<QwenResponse>(
+      this.options,
+      this.buildBody([...this.options.opening, ...turns], options),
+    ).finally(() => this.options.onModelTime?.(Date.now() - startedAt));
+    // Без инструментов начало другое, по нему о кеше не судим
+    if (mode !== "none") {
+      this.noticeColdOpening(data);
+    }
     const [choice] = data.choices ?? [];
     const content = choice?.message?.content ?? "";
     const calls = choice?.message?.tool_calls ?? [];
@@ -815,13 +1095,37 @@ export class QwenDialogs {
     // годится то, что модель сказала до него
     const said =
       mode === "none" && callAt >= 0 ? content.slice(0, callAt) : content;
+    const drawing = mayCall ? parseDrawing(calls, drawingTool) : undefined;
+    const link = mayCall ? parseLink(calls, linkTool) : undefined;
+    const chat = mayCall ? parseChatWish(calls, chatTool) : undefined;
+    // Одно дело за раз: заодно с рисунком или чтением память не трогаем
+    const memory =
+      mayCall && !(drawing ?? link ?? chat)
+        ? parseMemory(
+            // Вызов пришёл обычным текстом: выполнить нельзя, но и слова «запомнил» не годятся
+            callAt >= 0 &&
+              memoryTool &&
+              content.includes(memoryTool.function.name)
+              ? [
+                  {
+                    function: { name: memoryTool.function.name, arguments: "" },
+                  },
+                ]
+              : calls,
+            memoryTool,
+          )
+        : undefined;
     return {
       text: said.includes("<tool_call")
         ? ""
         : this.options.trim(said, choice?.finish_reason, isLong),
-      drawing: mayCall ? parseDrawing(calls, drawingTool) : undefined,
-      link: mayCall ? parseLink(calls, linkTool) : undefined,
-      chat: mayCall ? parseChatWish(calls, chatTool) : undefined,
+      drawing,
+      link,
+      chat,
+      memory: memory && {
+        ...memory,
+        reply: this.options.trim(memory.reply),
+      },
       calledTool: calls.length > 0 || callAt >= 0 || isCutCall,
       data,
     };
@@ -830,6 +1134,7 @@ export class QwenDialogs {
   private remember(
     { chatId, messageId }: QwenRequest,
     clearedAt: number | undefined,
+    memory: SeenMemory,
     exchanges: Exchange[],
     tokens: number,
     anyLanguage: boolean,
@@ -857,6 +1162,7 @@ export class QwenDialogs {
       lastMessageId,
       usedAt: this.now(),
       anyLanguage,
+      memory,
       needsNotes: kept.length < exchanges.length,
       clearedAt: current?.clearedAt,
     });

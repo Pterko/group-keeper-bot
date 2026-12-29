@@ -1,5 +1,5 @@
 import { DrawingError } from "./drawing.js";
-import { PICTURE_LIMITS } from "./picture-quota.js";
+import { EDIT_LIMITS, PICTURE_LIMITS } from "./picture-quota.js";
 
 export type PictureCounter = {
   get: (key: string) => Promise<number>;
@@ -19,8 +19,9 @@ export class PictureLimits {
     this.now = now;
   }
 
-  private keys(userId: number, chatId: number) {
-    const day = new Date(this.now()).toISOString().slice(0, 10);
+  private keys(userId: number, chatId: number, isEdit: boolean) {
+    const date = new Date(this.now()).toISOString().slice(0, 10);
+    const day = isEdit ? `${date}:edit` : date;
     return {
       person: `${day}:person:${userId}`,
       chat: `${day}:chat:${chatId}`,
@@ -28,20 +29,24 @@ export class PictureLimits {
     };
   }
 
-  async check(userId: number, chatId: number): Promise<void> {
-    const keys = this.keys(userId, chatId);
+  async check(userId: number, chatId: number, isEdit: boolean): Promise<void> {
+    const keys = this.keys(userId, chatId, isEdit);
+    const limits = isEdit ? EDIT_LIMITS : PICTURE_LIMITS;
     for (const scope of ["person", "chat", "bot"] as const) {
       // eslint-disable-next-line no-await-in-loop
-      if ((await this.counter.get(keys[scope])) >= PICTURE_LIMITS[scope]) {
-        throw new DrawingError(scope, "daily limit");
+      if ((await this.counter.get(keys[scope])) >= limits[scope]) {
+        throw new DrawingError(
+          isEdit ? "edits" : scope,
+          `daily limit of the ${scope}`,
+        );
       }
     }
   }
 
-  async spend(userId: number, chatId: number): Promise<void> {
+  async spend(userId: number, chatId: number, isEdit: boolean): Promise<void> {
     const expiresAt = new Date(this.now() + 2 * DAY_MS);
     await Promise.all(
-      Object.values(this.keys(userId, chatId)).map((key) =>
+      Object.values(this.keys(userId, chatId, isEdit)).map((key) =>
         this.counter.add(key, expiresAt),
       ),
     );

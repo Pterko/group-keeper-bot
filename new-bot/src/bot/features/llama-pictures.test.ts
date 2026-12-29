@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PICTURE_LIMITS } from "#root/bot/helpers/picture-quota.js";
 import { createTestBot, photoSizes } from "./llama-test-bot.js";
 
 const image = (name: string) => ({
@@ -20,6 +21,11 @@ const textOf = (request: any) => {
 };
 
 test("the bot sees photos and draws", async (t) => {
+  const { person } = PICTURE_LIMITS;
+  PICTURE_LIMITS.person = 10;
+  t.after(() => {
+    PICTURE_LIMITS.person = person;
+  });
   const drawCall = {
     choices: [
       {
@@ -176,6 +182,17 @@ test("the bot sees photos and draws", async (t) => {
   assert.equal(bot.drawn.length, pictures);
   assert.match(bot.sent[23].text, /какое фото править/);
   assert.match(bot.sent[24].text, /какое фото править/);
+
+  // Новые картинки у Ани кончились, а правка фото считается отдельно
+  edit("шляпа");
+  await bot.say("Аня", undefined, {
+    photo: photoSizes("real"),
+    caption: "гуф нарисуй ему шляпу",
+  });
+  await bot.settled(26);
+  assert.ok(bot.sent[25].photo);
+  assert.equal(bot.records[25].kind, "edit");
+  assert.equal(bot.records[25].cloudflare, true);
 
   // Начало запроса всегда одно и то же, иначе кеш модели бесполезен
   for (const { body } of bot.requests) {

@@ -44,6 +44,8 @@ const createConfigFromEnvironment = (environment: NodeJS.ProcessEnv) => {
     // Воркер, который читает страницы по ссылкам. Без обоих значений бот ссылки не открывает
     LINK_WORKER_URL: z.string().trim().default(""),
     LINK_WORKER_KEY: z.string().trim().default(""),
+    // Долгая память: «Гуф, запомни…», /memory и /forget. Работает только с Qwen4
+    BOT_MEMORY: z.boolean().default(false),
     FURRY_PATH: z.string().default("/app/furry/"),
     YTDLP_PATH: z.string().default("/usr/local/bin/yt-dlp"),
     FFMPEG_PATH: z.string().default("/usr/bin/ffmpeg"),

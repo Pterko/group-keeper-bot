@@ -89,6 +89,98 @@ async function askAndSend(
   answer.remember(sentText);
 }
 
+test("the bot does not touch its memory when nobody asked it to speak", async (t) => {
+  const memoryTool = {
+    type: "function" as const,
+    function: { name: "chat_memory", description: "", parameters: {} },
+  };
+  mockServer(t, ({ tool_choice: choice }) => {
+    if (choice === "none") {
+      return reply("просто слова");
+    }
+    const { data } = reply("");
+    const call = {
+      function: {
+        name: "chat_memory",
+        arguments: '{"action":"Забыть","number":"№7","reply":"ок"}',
+      },
+    };
+    const [{ message }] = data.choices;
+    Object.assign(message, { tool_calls: [call] });
+    return { data };
+  });
+  const dialogs = new QwenDialogs({ ...options, memoryTool });
+  const own = await dialogs.ask({ ...request(1, "ну"), mayUseTools: false });
+  assert.equal(own.memory, undefined);
+  assert.equal(own.text, "просто слова");
+  const { memory } = await dialogs.ask(request(2, "гуф забудь 7"));
+  assert.deepEqual(memory, {
+    action: "забыть",
+    number: 7,
+    text: "",
+    reply: "ок",
+  });
+});
+
+test("a promise to remember is checked before it reaches the chat", async (t) => {
+  const memoryTool = {
+    type: "function" as const,
+    function: { name: "chat_memory", description: "", parameters: {} },
+  };
+  const noting = (saved: string) => {
+    const { data } = reply("");
+    const call = {
+      function: {
+        name: "chat_memory",
+        arguments: `{"action":"запомнить","text":"${saved}","reply":"Есть."}`,
+      },
+    };
+    Object.assign(data.choices[0].message, { tool_calls: [call] });
+    return { data };
+  };
+  // Что модель ответит сначала и что после напоминания
+  let answers: unknown[] = [];
+  const { bodies } = mockServer(t, () => answers.shift());
+  const dialogs = new QwenDialogs({ ...options, memoryTool });
+  const ask = (id: number, ...said: unknown[]) => {
+    answers = said;
+    bodies.length = 0;
+    return dialogs.ask(request(id, "гуф, запиши: сбор в девять", id));
+  };
+  // Просили и пообещала: спрашиваем, просят ли, и даём записать
+  const yes = reply("Да.");
+  const saved = await ask(2, reply("Записал, буду."), yes, noting("в девять"));
+  assert.equal(saved.memory?.text, "в девять");
+  assert.match(
+    String(bodies[2].messages.at(-1)?.content),
+    /Вызови chat_memory/,
+  );
+  saved.remember("Есть.", { result: "Записано." });
+
+  // Лишние вопросы и неверное «записал» в разговоре не остаются
+  await ask(2, reply("Ага."));
+  const seen = JSON.stringify(bodies[0].messages);
+  assert.doesNotMatch(seen, /Записал, буду|да или нет|Вызови/);
+
+  // Не просили: первый ответ остаётся
+  const plain = await ask(3, reply("Забыл, и ладно."), reply("нет"));
+  assert.equal(plain.memory, undefined);
+  assert.equal(plain.text, "Забыл, и ладно.");
+
+  // Просили, но записать так и не вышло: «записал» в чат не уходит
+  const unsaved = await ask(4, reply("Записал."), yes, reply("Записал."));
+  assert.equal(unsaved.memory?.action, "");
+  const broken = await ask(5, reply("Записал."), yes, failure(500));
+  assert.equal(broken.memory?.action, "");
+
+  // Обычный разговор лишних запросов не стоит, а своей воли у бота нет
+  await ask(6, reply("Перезаписал кассету, а ты?"), reply("лишнее"));
+  assert.equal(answers.length, 1);
+  answers = [reply("Записал."), reply("лишнее")];
+  await dialogs.ask({ ...request(7, "ну", 7), mayUseTools: false });
+  assert.equal(answers.length, 1);
+});
+
 test("the dialog only grows at the end, so the model can reuse its cache", async (t) => {
   const { bodies, post } = mockServer(t, () => reply("Привет."));
   const dialogs = new QwenDialogs(options);
@@ -640,6 +732,35 @@ test("whether an answer is expected is read from one word or a tool call", async
   }
 });
 
+test("only a clear yes confirms what the model is about to do", async (t) => {
+  const called = toolCall('{"description":"лиса","caption":"а"}');
+  const cases: [unknown[], boolean][] = [
+    [[reply("Да.")], true],
+    [[reply("**да**")], true],
+    [[reply("нет")], false],
+    [[reply("Давно пора")], false],
+    [[reply("Да нет, это оборот")], false],
+    [[reply("")], false],
+    [[called, reply("да")], true],
+    [[called, reply("нет")], false],
+  ];
+  for (const [answers, expected] of cases) {
+    const left = [...answers];
+    const { bodies, post } = mockServer(t, () => left.shift());
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    assert.equal(
+      // eslint-disable-next-line no-await-in-loop
+      await dialogs.isConfirmed(request(1, "забудь"), "да или нет"),
+      expected,
+    );
+    assert.deepEqual(
+      bodies.map((body) => body.tool_choice),
+      ["auto", "none"].slice(0, answers.length),
+    );
+    post.mock.restore();
+  }
+});
+
 test("every request names its own presence penalty and no grammar", async (t) => {
   const { bodies } = mockServer(t, () => reply("Да."));
   await new QwenDialogs(options).ask(request(1, "раз"));
@@ -649,4 +770,164 @@ test("every request names its own presence penalty and no grammar", async (t) =>
     assert.equal((body as { presence_penalty?: number }).presence_penalty, 0);
     assert.ok(!("grammar" in body));
   }
+});
+
+const longOpening: QwenMessage[] = [
+  ...opening,
+  { role: "user", content: "пример" },
+  { role: "assistant", content: "ответ" },
+];
+
+function cached(content: string, cacheN: number, promptN: number) {
+  const { data } = reply(content);
+  return {
+    data: { ...data, timings: { cache_n: cacheN, prompt_n: promptN } },
+  };
+}
+
+const isWarmUp = (body: Body) => body.messages.length === 2;
+const settle = () =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+test("a cold opening is sent once more on its own, after the answer", async (t) => {
+  let isCold = true;
+  const { bodies } = mockServer(t, (body) => {
+    if (isWarmUp(body)) {
+      isCold = false;
+      return cached("П", 900, 1000);
+    }
+    return isCold ? cached("Ага.", 0, 2000) : cached("Ага.", 1890, 30);
+  });
+  let now = 0;
+  const dialogs = new QwenDialogs(
+    { ...options, opening: longOpening, drawingTool },
+    () => now,
+  );
+
+  await dialogs.ask(request(1, "раз", 1));
+  await settle();
+  assert.deepEqual(bodies.map(isWarmUp), [false, true]);
+  const [answer, warmUp] = bodies as (Body & { max_tokens: number })[];
+  // Начало запроса то же до последнего примера, иначе кеш не пригодится
+  assert.deepEqual(warmUp, {
+    ...answer,
+    messages: longOpening.slice(0, 2),
+    max_tokens: 1,
+  });
+
+  // Начало уже в кеше: больше не нужно
+  now += 60 * 60 * 1000;
+  await dialogs.ask(request(1, "два", 2));
+  await settle();
+  assert.equal(bodies.length, 3);
+
+  // Модель перезапустили
+  isCold = true;
+  await dialogs.ask(request(1, "три", 3));
+  await settle();
+  assert.deepEqual(bodies.slice(3).map(isWarmUp), [false, true]);
+});
+
+test("a partly cached opening is cold, and a failed warm-up is tried again", async (t) => {
+  let cacheN = 0;
+  let isDown = false;
+  const { bodies } = mockServer(t, (body) => {
+    if (!isWarmUp(body)) {
+      return cached("Ага.", cacheN, 100);
+    }
+    return isDown ? failure(502) : cached("П", 0, 1900);
+  });
+  const warmUps = () => bodies.filter(isWarmUp).length;
+  let now = 0;
+  const dialogs = new QwenDialogs(
+    { ...options, opening: longOpening },
+    () => now,
+  );
+  const askLater = async (chatId: number) => {
+    now += 11 * 60 * 1000;
+    await dialogs.ask(request(1, "раз", chatId));
+    await settle();
+  };
+  await askLater(1);
+  assert.equal(warmUps(), 1);
+
+  // В кеше только описание инструментов
+  cacheN = 942;
+  isDown = true;
+  await askLater(2);
+  assert.equal(warmUps(), 2);
+
+  cacheN = 1890;
+  isDown = false;
+  await askLater(3);
+  assert.equal(warmUps(), 3);
+  await askLater(4);
+  assert.equal(warmUps(), 3);
+});
+
+test("a request without tools says nothing about the opening", async (t) => {
+  // Пустой ответ бот переспрашивает уже без инструментов, там начало другое
+  const { bodies } = mockServer(t, (body) => {
+    if (isWarmUp(body)) {
+      return cached("П", 0, 1900);
+    }
+    return body.tool_choice === "none"
+      ? cached("Ага.", 0, 1500)
+      : cached("", 1890, 30);
+  });
+  let now = 0;
+  const dialogs = new QwenDialogs(
+    { ...options, opening: longOpening, drawingTool },
+    () => now,
+  );
+  await dialogs.ask(request(1, "раз", 1));
+  await settle();
+  now += 60 * 60 * 1000;
+  await dialogs.ask(request(1, "два", 2));
+  await settle();
+  assert.deepEqual(
+    bodies.map((body) => (isWarmUp(body) ? "warm-up" : body.tool_choice)),
+    ["auto", "none", "warm-up", "auto", "none"],
+  );
+});
+
+test("a failed warm-up does not spoil answers or repeat at once", async (t) => {
+  const { bodies } = mockServer(t, (body) =>
+    isWarmUp(body) ? failure(502) : cached("Ага.", 0, 2000),
+  );
+  let now = 0;
+  const dialogs = new QwenDialogs(
+    { ...options, opening: longOpening },
+    () => now,
+  );
+  const first = await dialogs.ask(request(1, "раз", 1));
+  assert.equal(first.text, "Ага.");
+  await settle();
+  now += 60 * 1000;
+  await dialogs.ask(request(1, "два", 2));
+  await settle();
+  assert.equal(bodies.filter(isWarmUp).length, 1);
+  now += 10 * 60 * 1000;
+  await dialogs.ask(request(1, "три", 3));
+  await settle();
+  assert.equal(bodies.filter(isWarmUp).length, 2);
+});
+
+test("the warm-up does not get ahead of an answer that is about to follow", async (t) => {
+  let decision = "ответить";
+  const { bodies } = mockServer(t, (body) =>
+    cached(isWarmUp(body) ? "П" : decision, 0, 2000),
+  );
+  const expected = new QwenDialogs({ ...options, opening: longOpening });
+  assert.equal(await expected.isAnswerExpected(request(1, "раз"), "?"), true);
+  await settle();
+  assert.equal(bodies.filter(isWarmUp).length, 0);
+
+  decision = "молчать";
+  const silent = new QwenDialogs({ ...options, opening: longOpening });
+  assert.equal(await silent.isAnswerExpected(request(1, "раз"), "?"), false);
+  await settle();
+  assert.equal(bodies.filter(isWarmUp).length, 1);
 });

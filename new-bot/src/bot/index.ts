@@ -112,6 +112,12 @@ export function createBot(token: string, options: Options = {}) {
     { command: "roll", description: "Сгенерировать случайное число" },
     { command: "toxic", description: "Показать таблицу главных токсов" },
     { command: "clear_chat_context", description: "Очистить контекст чата (для нейронки)" },
+    ...(config.BOT_MEMORY && config.LLM_URL && config.LLM_KEY
+      ? [
+          { command: "memory", description: "Что просили запомнить" },
+          { command: "forget", description: "Убрать заметку по номеру" },
+        ]
+      : []),
   ]);
 
   // must be the last handler
