@@ -45,6 +45,7 @@ import {
   MAX_DIGEST_LENGTH,
   MAX_QWEN_ANSWER_LENGTH,
   MAX_RECAP_LENGTH,
+  buildForgetQuestion,
   buildQwenSystemPrompt,
   chatTool,
   drawingTool,
@@ -70,8 +71,10 @@ import {
   recapRange,
 } from "#root/bot/helpers/chat-digests.js";
 import {
+  WHICH_NOTE,
   changeMemory,
   describeMemory,
+  failed,
   listMemory,
   readMemory,
   removeNotes,
@@ -109,7 +112,7 @@ const botName = "Гуфовский";
 // Метка версии обработчика — видна в логах при старте каждой задачи. Позволяет
 // на проде мгновенно убедиться, что крутится актуальный код, а не старый образ.
 const HANDLER_VERSION = "chat-nostream-v4";
-const QWEN_HANDLER_VERSION = "qwen4-memory-v9";
+const QWEN_HANDLER_VERSION = "qwen4-memory-v10";
 
 // Модель и параметры генерации держим в коде (см. план перехода на Qwen3.5).
 // Меняются редко и должны версионироваться — это «характер» бота, а не секрет окружения.
@@ -616,9 +619,25 @@ const MEMORY_REPLIES: Record<string, string> = {
   забыть: "Вычеркнул.",
 };
 
-async function remember(ctx: Context, wish: QwenMemoryWish) {
+async function remember(
+  ctx: Context,
+  wish: QwenMemoryWish,
+  isConfirmed: (question: string) => Promise<boolean>,
+) {
   const { from, chat, date } = ctx.message!;
   try {
+    if (wish.action === "забыть" && wish.number) {
+      const { notes } = await readMemory(chat.id);
+      const note = notes.find(({ number }) => number === wish.number);
+      if (
+        note &&
+        !(await isConfirmed(
+          buildForgetQuestion(note.number, escapeLine(note.text)),
+        ))
+      ) {
+        return { text: WHICH_NOTE, result: failed(WHICH_NOTE).result };
+      }
+    }
     const { problem, ...change } = await changeMemory(
       chat.id,
       wish,
@@ -864,7 +883,9 @@ async function generateWithQwen(
     : undefined;
   // Модель своё уже сказала, поэтому повторы запроса к ней ничего дважды не запишут
   const remembered = answer.memory
-    ? await remember(ctx, answer.memory)
+    ? await remember(ctx, answer.memory, (question) =>
+        dialogs.isConfirmed(request, question),
+      )
     : undefined;
   if (answer.memory) {
     const { action, number } = answer.memory;

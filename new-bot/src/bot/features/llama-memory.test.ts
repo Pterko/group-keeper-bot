@@ -244,6 +244,41 @@ test("the bot keeps what it was asked to remember", async (t) => {
     await run(`/forget ${notes().at(-1).number}`);
   });
 
+  await t.test("a note goes only after a clear yes", async () => {
+    next = () => call({ action: "запомнить", text: "шесть", reply: "Ок" });
+    await ask("гуф запомни шесть");
+    const { number } = notes().at(-1);
+    const questionOf = (index: number) =>
+      String(bot.requests.at(index)!.body.messages.at(-1).content);
+    let verdict = "нет";
+    next = () =>
+      questionOf(-1).endsWith("да или нет.")
+        ? reply(verdict)
+        : call({ action: "забыть", number, reply: "Стёр" });
+    assert.equal(
+      (await ask("гуф да забудь, проехали")).text,
+      "Не понял, про какую заметку речь. Назови номер, он виден в /memory.",
+    );
+    assert.equal(notes().at(-1).number, number);
+    verdict = "Да.";
+    assert.equal(
+      (await ask("гуф забудь это")).text,
+      `Стёр\n\n🗑 Забыл №${number}: шесть`,
+    );
+    assert.match(questionOf(-1), new RegExp(`№${number}: «шесть»`));
+    // Переспрос продолжает тот же запрос, поэтому прочитанное берётся из кеша
+    const [first, second] = bot.requests
+      .slice(-2)
+      .map(({ body }) => body.messages);
+    assert.equal(second.length, first.length);
+    assert.deepEqual(second.slice(0, -1), first.slice(0, -1));
+    assert.ok(second.at(-1).content.startsWith(first.at(-1).content));
+    // В разговор он не попадает
+    next = () => reply("ага");
+    await ask("гуф ясно");
+    assert.doesNotMatch(dialogOf(-1), /да или нет/);
+  });
+
   await t.test("the base is down: the bot answers and admits it", async () => {
     bot.memory.state.failure = new Error("no base");
     next = () => reply("ага");

@@ -567,28 +567,9 @@ export class QwenDialogs {
     request: QwenRequest,
     question: string,
   ): Promise<boolean> {
-    const dialog = this.recall(request.chatId);
-    const { message, start, exchanges } = await QwenDialogs.nextTurn(
-      request,
-      dialog,
-    );
-    const { content } = message;
-    const decision = this.generate(
-      [
-        ...start,
-        ...exchanges.flatMap(({ messages }) => messages),
-        {
-          role: "user",
-          content:
-            typeof content === "string"
-              ? `${content}\n\n${question}`
-              : [...content, { type: "text", text: question }],
-        },
-      ],
-      { tools: "ignore", temperature: 0, maxTokens: MAX_DECISION_TOKENS },
-    );
+    const turns = await this.turnsWithQuestion(request, question);
     try {
-      const { text, calledTool } = await decision;
+      const { text, calledTool } = await this.decide(turns);
       // Уже тянется рисовать или открывать ссылку: значит, просят его
       const isExpected = calledTool || /^[^а-яё]*ответить/i.test(text);
       if (!isExpected) {
@@ -602,6 +583,47 @@ export class QwenDialogs {
       }
       throw error;
     }
+  }
+
+  // Точно ли автор просит то, что модель собралась сделать. Всё, кроме одного слова «да», значит нет
+  async isConfirmed(request: QwenRequest, question: string): Promise<boolean> {
+    const turns = await this.turnsWithQuestion(request, question);
+    let decision = await this.decide(turns);
+    if (decision.calledTool) {
+      // Снова позвала инструмент вместо ответа: без них он дольше, зато будет словом
+      decision = await this.decide(turns, "none");
+    }
+    return /^[^а-яё]*да[^а-яё]*$/i.test(decision.text);
+  }
+
+  private decide(turns: QwenMessage[], tools: "ignore" | "none" = "ignore") {
+    return this.generate(turns, {
+      tools,
+      temperature: 0,
+      maxTokens: MAX_DECISION_TOKENS,
+    });
+  }
+
+  private async turnsWithQuestion(
+    request: QwenRequest,
+    question: string,
+  ): Promise<QwenMessage[]> {
+    const { message, start, exchanges } = await QwenDialogs.nextTurn(
+      request,
+      this.recall(request.chatId),
+    );
+    const { content } = message;
+    return [
+      ...start,
+      ...exchanges.flatMap(({ messages }) => messages),
+      {
+        role: "user",
+        content:
+          typeof content === "string"
+            ? `${content}\n\n${question}`
+            : [...content, { type: "text", text: question }],
+      },
+    ];
   }
 
   private static async nextTurn(

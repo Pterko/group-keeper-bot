@@ -673,6 +673,35 @@ test("whether an answer is expected is read from one word or a tool call", async
   }
 });
 
+test("only a clear yes confirms what the model is about to do", async (t) => {
+  const called = toolCall('{"description":"лиса","caption":"а"}');
+  const cases: [unknown[], boolean][] = [
+    [[reply("Да.")], true],
+    [[reply("**да**")], true],
+    [[reply("нет")], false],
+    [[reply("Давно пора")], false],
+    [[reply("Да нет, это оборот")], false],
+    [[reply("")], false],
+    [[called, reply("да")], true],
+    [[called, reply("нет")], false],
+  ];
+  for (const [answers, expected] of cases) {
+    const left = [...answers];
+    const { bodies, post } = mockServer(t, () => left.shift());
+    const dialogs = new QwenDialogs({ ...options, drawingTool });
+    assert.equal(
+      // eslint-disable-next-line no-await-in-loop
+      await dialogs.isConfirmed(request(1, "забудь"), "да или нет"),
+      expected,
+    );
+    assert.deepEqual(
+      bodies.map((body) => body.tool_choice),
+      ["auto", "none"].slice(0, answers.length),
+    );
+    post.mock.restore();
+  }
+});
+
 test("every request names its own presence penalty and no grammar", async (t) => {
   const { bodies } = mockServer(t, () => reply("Да."));
   await new QwenDialogs(options).ask(request(1, "раз"));
