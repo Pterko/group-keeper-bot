@@ -50,6 +50,7 @@ import {
   drawingTool,
   fewShotMessages,
   linkTool,
+  memoryTool,
   systemPrompt,
 } from "#root/bot/helpers/llama-prompt.js";
 import {
@@ -68,6 +69,16 @@ import {
   readPast,
   recapRange,
 } from "#root/bot/helpers/chat-digests.js";
+import {
+  changeMemory,
+  describeMemory,
+  listMemory,
+  readMemory,
+  removeNotes,
+  toMemoryHtml,
+  withoutMemoryLines,
+  withoutMentions,
+} from "#root/bot/helpers/chat-memory.js";
 import { quietly } from "#root/bot/helpers/stray-errors.js";
 import {
   QwenDialogs,
@@ -75,6 +86,8 @@ import {
   type QwenChatWish,
   type QwenDrawing,
   type QwenLinkResult,
+  type QwenMemory,
+  type QwenMemoryWish,
   type QwenPhoto,
   type QwenRequest,
 } from "#root/bot/helpers/qwen.js";
@@ -96,7 +109,7 @@ const botName = "Гуфовский";
 // Метка версии обработчика — видна в логах при старте каждой задачи. Позволяет
 // на проде мгновенно убедиться, что крутится актуальный код, а не старый образ.
 const HANDLER_VERSION = "chat-nostream-v4";
-const QWEN_HANDLER_VERSION = "qwen4-recap-v8";
+const QWEN_HANDLER_VERSION = "qwen4-memory-v9";
 
 // Модель и параметры генерации держим в коде (см. план перехода на Qwen3.5).
 // Меняются редко и должны версионироваться — это «характер» бота, а не секрет окружения.
@@ -164,6 +177,8 @@ type Generated = {
   >;
   tools: string[];
   picture?: Buffer;
+  // Что на самом деле записано в долгую память. Видит только чат, но не модель
+  memoryLine?: string;
   // Возвращает true, если старая половина диалога забыта
   remember?: (sentText: string) => boolean;
 };
@@ -322,6 +337,7 @@ function describeLinks(links: string[]): string {
 
 const canDraw = Boolean(config.CF_ACCOUNT_ID && config.CF_AI_TOKEN);
 const canReadLinks = Boolean(config.LINK_WORKER_URL && config.LINK_WORKER_KEY);
+const canRemember = config.BOT_MEMORY;
 
 // С негодным сертификатом бот не запустится: лучше узнать сразу, чем молча не отвечать
 const qwenServer: QwenServer | undefined =
@@ -344,19 +360,25 @@ const qwen = qwenServer
       opening: [
         {
           role: "system",
-          content: buildQwenSystemPrompt(canDraw, canReadLinks, true),
+          content: buildQwenSystemPrompt(
+            canDraw,
+            canReadLinks,
+            true,
+            canRemember,
+          ),
         },
         ...fewShotMessages,
       ],
       trim: (answer, finishReason, isLong) =>
         trimAnswer(
-          answer,
+          canRemember ? withoutMemoryLines(answer) : answer,
           finishReason,
           isLong ? MAX_RECAP_LENGTH : MAX_QWEN_ANSWER_LENGTH,
         ),
       drawingTool: canDraw ? drawingTool : undefined,
       linkTool: canReadLinks ? linkTool : undefined,
       chatTool,
+      memoryTool: canRemember ? memoryTool : undefined,
       onModelTime: addModelTime,
     })
   : undefined;
@@ -585,6 +607,43 @@ async function draw(
   }
 }
 
+const MEMORY_FAILED = "Не вышло: память сейчас не отвечает. Попробуй позже.";
+
+// Что сказать, если модель забыла фразу для чата
+const MEMORY_REPLIES: Record<string, string> = {
+  запомнить: "Записал.",
+  исправить: "Поправил.",
+  забыть: "Вычеркнул.",
+};
+
+async function remember(ctx: Context, wish: QwenMemoryWish) {
+  const { from, chat, date } = ctx.message!;
+  try {
+    const { problem, ...change } = await changeMemory(
+      chat.id,
+      wish,
+      {
+        id: from.id,
+        name: [from.first_name, from.last_name].filter(Boolean).join(" "),
+      },
+      new Date(date * 1000),
+    );
+    return {
+      ...change,
+      text: problem ?? (wish.reply || MEMORY_REPLIES[wish.action]),
+    };
+  } catch (error) {
+    ctx.logger.warn({
+      msg: "llama memory not changed",
+      error: error instanceof Error ? error.name : "unknown",
+    });
+    return {
+      text: MEMORY_FAILED,
+      result: `Ничего не записано. ${MEMORY_FAILED}`,
+    };
+  }
+}
+
 function buildPageTurn(page: Page, target: string): string {
   return `<page>
 Адрес: ${escapePromptText(page.url)}
@@ -699,6 +758,7 @@ async function generateWithQwen(
   };
 
   let notes: Promise<string> | undefined;
+  let memory: Promise<QwenMemory | undefined> | undefined;
   const context = [
     `Сейчас: ${formatNow(new Date(message.date * 1000), config.BOT_TIMEZONE)}`,
     describeReplied(message, ctx.me.id),
@@ -719,6 +779,12 @@ async function generateWithQwen(
       notes ??= loadChatNotes(ctx, message.chat.id);
       return notes;
     },
+    loadMemory: canRemember
+      ? () => {
+          memory ??= loadChatMemory(ctx, message.chat.id);
+          return memory;
+        }
+      : undefined,
     buildTurn: (...wanted) => {
       const key = JSON.stringify(wanted.map((value) => value ?? null));
       const turn = built.get(key) ?? buildTurn(...wanted);
@@ -796,6 +862,14 @@ async function generateWithQwen(
   const drawn = answer.drawing
     ? await draw(ctx, answer.drawing, answer.lastPicture)
     : undefined;
+  // Модель своё уже сказала, поэтому повторы запроса к ней ничего дважды не запишут
+  const remembered = answer.memory
+    ? await remember(ctx, answer.memory)
+    : undefined;
+  if (answer.memory) {
+    const { action, number } = answer.memory;
+    tools.push(`память: ${action} ${number ? `№${number}` : ""}`.trim());
+  }
   let kind: LlmRecord["kind"] = answer.photos > 0 ? "photo" : "text";
   if (linkOutcome) {
     kind = "link";
@@ -811,17 +885,23 @@ async function generateWithQwen(
   }
 
   return {
-    text: drawn ? drawn.text : answer.text,
+    text: (drawn ?? remembered)?.text ?? answer.text,
     picture: drawn?.picture,
+    memoryLine: remembered?.line,
     remember: (sentText) =>
       answer.remember(
         sentText,
-        drawn && {
-          result: drawn.result,
-          picture:
-            drawn.picture &&
-            `data:image/jpeg;base64,${drawn.picture.toString("base64")}`,
-        },
+        drawn
+          ? {
+              result: drawn.result,
+              picture:
+                drawn.picture &&
+                `data:image/jpeg;base64,${drawn.picture.toString("base64")}`,
+            }
+          : remembered && {
+              result: remembered.result,
+              memoryVersion: remembered.version,
+            },
       ),
     metrics: {
       model: answer.model,
@@ -854,6 +934,22 @@ async function generateWithQwen(
     },
     tools,
   };
+}
+
+// Не прочиталось: отвечаем без памяти, а на следующем вопросе попробуем снова
+async function loadChatMemory(
+  ctx: Context,
+  chatId: number,
+): Promise<QwenMemory | undefined> {
+  try {
+    return describeMemory(await readMemory(chatId), config.BOT_TIMEZONE);
+  } catch (error) {
+    ctx.logger.warn({
+      msg: "llama memory not loaded",
+      error: error instanceof Error ? error.name : "unknown",
+    });
+    return undefined;
+  }
 }
 
 // Без записей бот просто не помнит прошлого, это не повод не отвечать
@@ -944,14 +1040,17 @@ const queue = async.queue(async (task: LLamaTask) => {
       record: details,
       tools,
       picture,
-      remember,
+      memoryLine,
+      remember: keepInDialog,
     } = generated;
     if (!final && !picture) {
       throw new EmptyAnswerError();
     }
 
     // Рендер — с форматированием (HTML), с откатом на plain при ошибке парсинга.
-    const html = toTelegramHtml(final);
+    const html = [toTelegramHtml(final), toMemoryHtml(memoryLine ?? "")]
+      .filter(Boolean)
+      .join("\n\n");
     const send = async (text: string, parseMode?: "HTML") => {
       const options = {
         reply_to_message_id: replyToId,
@@ -968,9 +1067,13 @@ const queue = async.queue(async (task: LLamaTask) => {
             ...(qwen ? { link_preview_options: { is_disabled: true } } : {}),
           });
     };
-    const sent = await send(html, "HTML").catch(() => send(final));
+    const sent = await send(html, "HTML").catch(() =>
+      send(
+        [final, withoutMentions(memoryLine ?? "")].filter(Boolean).join("\n\n"),
+      ),
+    );
 
-    const trimmed = remember?.(final || "Готово.");
+    const trimmed = keepInDialog?.(final || "Готово.");
     record({ ...details, picture: Boolean(picture), trimmed }, tools, final);
 
     log.info({
@@ -1027,10 +1130,16 @@ const queue = async.queue(async (task: LLamaTask) => {
       generated?.tools ?? [],
     );
     if (!task.isOwn && isAnswerExpected) {
+      // Записалось, а ответ не ушёл: пусть не просят записать то же самое ещё раз
+      const { memoryLine } = generated ?? {};
       await ctx
-        .reply("Не удалось сгенерировать ответ. Попробуйте позже.", {
-          reply_to_message_id: replyToId,
-        })
+        .reply(
+          memoryLine
+            ? toMemoryHtml(memoryLine)
+            : "Не удалось сгенерировать ответ. Попробуйте позже.",
+          // Просьбу могли удалить, но о записи чат узнать должен
+          memoryLine ? {} : { reply_to_message_id: replyToId },
+        )
         .catch(() => undefined);
     }
   } finally {
@@ -1220,13 +1329,64 @@ composer.command("clear_chat_context", async (ctx, next) => {
   qwen?.forget(ctx.message.chat.id, ctx.message.message_id);
   quietly(
     ctx,
-    ctx.reply("Всё, забыл, о чём мы говорили. Начинаем с чистого листа.", {
-      reply_to_message_id: ctx.message.message_id,
-    }),
+    ctx.reply(
+      `Всё, забыл, о чём мы говорили. Начинаем с чистого листа.${canRemember ? " Что просили запомнить, помню: /memory" : ""}`,
+      { reply_to_message_id: ctx.message.message_id },
+    ),
   );
 
   await next();
 });
+
+// Команды памяти работают без модели, поэтому заметку можно убрать, даже когда она лежит
+async function answerAboutMemory(
+  ctx: Context,
+  work: (chatId: number) => Promise<string>,
+): Promise<void> {
+  const { chat, message_id: messageId } = ctx.message!;
+  let text = MEMORY_FAILED;
+  try {
+    text = await work(chat.id);
+  } catch (error) {
+    ctx.logger.warn({
+      msg: "llama memory command failed",
+      error: error instanceof Error ? error.name : "unknown",
+    });
+  }
+  quietly(
+    ctx,
+    ctx.reply(toMemoryHtml(text), {
+      reply_to_message_id: messageId,
+      disable_notification: true,
+      link_preview_options: { is_disabled: true },
+    }),
+  );
+}
+
+if (qwen && canRemember) {
+  composer.command("memory", async (ctx, next) => {
+    if (ctx.message) {
+      await answerAboutMemory(ctx, async (chatId) =>
+        listMemory(await readMemory(chatId), config.BOT_TIMEZONE),
+      );
+    }
+    await next();
+  });
+
+  composer.command("forget", async (ctx, next) => {
+    if (ctx.message) {
+      const numbers = (ctx.match.match(/\b\d{1,9}\b/g) ?? []).map(Number);
+      await answerAboutMemory(ctx, async (chatId) => {
+        if (numbers.length === 0) {
+          return "Какую заметку убрать? Напиши номер, например: /forget 7. Список в /memory.";
+        }
+        const { line, problem } = await removeNotes(chatId, numbers);
+        return line ?? problem ?? MEMORY_FAILED;
+      });
+    }
+    await next();
+  });
+}
 
 composer.hears(/^/i, messageHandler);
 

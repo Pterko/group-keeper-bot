@@ -89,6 +89,39 @@ async function askAndSend(
   answer.remember(sentText);
 }
 
+test("the bot does not touch its memory when nobody asked it to speak", async (t) => {
+  const memoryTool = {
+    type: "function" as const,
+    function: { name: "chat_memory", description: "", parameters: {} },
+  };
+  mockServer(t, ({ tool_choice: choice }) => {
+    if (choice === "none") {
+      return reply("просто слова");
+    }
+    const { data } = reply("");
+    const call = {
+      function: {
+        name: "chat_memory",
+        arguments: '{"action":"Забыть","number":"№7","reply":"ок"}',
+      },
+    };
+    const [{ message }] = data.choices;
+    Object.assign(message, { tool_calls: [call] });
+    return { data };
+  });
+  const dialogs = new QwenDialogs({ ...options, memoryTool });
+  const own = await dialogs.ask({ ...request(1, "ну"), mayUseTools: false });
+  assert.equal(own.memory, undefined);
+  assert.equal(own.text, "просто слова");
+  const { memory } = await dialogs.ask(request(2, "гуф забудь 7"));
+  assert.deepEqual(memory, {
+    action: "забыть",
+    number: 7,
+    text: "",
+    reply: "ок",
+  });
+});
+
 test("the dialog only grows at the end, so the model can reuse its cache", async (t) => {
   const { bodies, post } = mockServer(t, () => reply("Привет."));
   const dialogs = new QwenDialogs(options);

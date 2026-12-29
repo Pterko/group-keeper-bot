@@ -53,6 +53,22 @@ const PERIODS = new Map([
 
 export type QwenChatWish = { period: string; hours?: number; topic?: string };
 
+// Просьба модели запомнить, исправить или забыть. Аргументы могут быть неполными: что с
+// ними делать, решает программа
+export type QwenMemoryWish = {
+  action: string; // запомнить, исправить, забыть или пусто, если не разобрать
+  number?: number; // какую заметку
+  text: string;
+  reply: string; // что бот скажет в чат
+};
+
+// Что чат просил запомнить. version меняется с каждой правкой списка
+export type QwenMemory = {
+  version: number;
+  start: string; // для начала разговора, пусто, если помнить нечего
+  update: string; // когда список изменился посреди разговора
+};
+
 // Что модель хочет прочитать и чем это откроет
 type Reading = {
   tool?: QwenTool;
@@ -88,6 +104,8 @@ export type QwenOptions = QwenServer & {
   linkTool?: QwenTool;
   // Инструмент чтения прошлой переписки. Без него модель её не пересказывает
   chatTool?: QwenTool;
+  // Инструмент долгой памяти. Без него модель помнит только разговор
+  memoryTool?: QwenTool;
   // Короткое рассуждение перед ответом: точнее выбирает инструмент, но может быть медленнее
   think?: boolean;
   // Сколько миллисекунд занял один запрос к модели, даже неудачный
@@ -107,6 +125,8 @@ export type QwenRequest = {
   readChat?: (wish: QwenChatWish) => Promise<QwenLinkResult>;
   // Что бот помнит о чате: с этого начинается новый или обрезанный диалог
   loadNotes?: () => Promise<string>;
+  // Что просили запомнить надолго. undefined: узнать не вышло, попробуем в следующий раз
+  loadMemory?: () => Promise<QwenMemory | undefined>;
   // Реплика для модели: сообщения чата после afterId и сам вопрос. 0 значит «диалога ещё нет».
   // latestPhotoId: последнее фото, которое модель уже видит в диалоге, второй раз не нужно
   buildTurn: (
@@ -122,9 +142,17 @@ export type QwenRequest = {
   }>;
 };
 
+// Чем кончилось то, о чём просила модель
+type QwenDone = {
+  result: string;
+  picture?: string;
+  memoryVersion?: number; // версия списка после правки, если она была
+};
+
 export type QwenAnswer = {
   text: string;
   drawing?: QwenDrawing;
+  memory?: QwenMemoryWish;
   lastPicture?: string; // фото, которое просят изменить, data URL
   photos: number;
   finishReason?: string;
@@ -138,12 +166,15 @@ export type QwenAnswer = {
   completionTokens: number;
   generationTps: number;
   // Вызвать, когда ответ отправлен в чат: дописывает его в диалог.
-  // drawn: что вышло с рисованием, если модель просила нарисовать.
+  // done: что вышло, если модель просила нарисовать или запомнить.
   // Возвращает true, если старая половина диалога забыта
-  remember: (
-    sentText: string,
-    drawn?: { result: string; picture?: string },
-  ) => boolean;
+  remember: (sentText: string, done?: QwenDone) => boolean;
+};
+
+// Что модель знает о долгой памяти чата
+type SeenMemory = {
+  start: string; // список в начале разговора. Не меняется, иначе всё после него читалось бы заново
+  version?: number; // какую версию списка модель видела последней
 };
 
 // Вопрос, ответ и всё, что между ними: режется только целиком
@@ -158,6 +189,7 @@ type Dialog = {
   lastPicture?: string; // последнее фото или рисунок бота: его и правим
   lastMessageId: number;
   usedAt: number;
+  memory?: SeenMemory;
   needsNotes?: boolean; // начало забыто, в новое нужно вписать, что было раньше
   clearedAt?: number; // сообщение, которым попросили забыть разговор
   anyLanguage: boolean; // последний вопрос допускал другой язык
@@ -358,6 +390,42 @@ function parseDrawing(
   }
 }
 
+const MEMORY_ACTIONS = ["запомнить", "исправить", "забыть"];
+
+const trimmed = (value: unknown) =>
+  typeof value === "string" ? value.trim() : "";
+
+// Позвала и ошиблась в аргументах: всё равно считается просьбой. Иначе бот ответил бы
+// обычными словами «запомнил», ничего не записав
+function parseMemory(
+  calls: Partial<QwenToolCall>[] | undefined,
+  tool?: QwenTool,
+): QwenMemoryWish | undefined {
+  const call = calls?.find(
+    (candidate) => candidate.function?.name === tool?.function.name,
+  );
+  if (!tool || !call?.function) {
+    return undefined;
+  }
+  let given: Record<string, unknown> = {};
+  try {
+    given = JSON.parse(call.function.arguments) ?? {};
+  } catch {
+    // останется пустая просьба
+  }
+  // «№7», «7» и 7 значат одно и то же
+  const action = trimmed(given.action).toLowerCase();
+  const [digits] = /\d{1,9}/.exec(String(given.number ?? "")) ?? [];
+  return {
+    // «запомни» вместо «запомнить» тоже годится, непонятное становится пустым
+    action:
+      MEMORY_ACTIONS.find((name) => action.startsWith(name.slice(0, 4))) ?? "",
+    ...(digits ? { number: Number(digits) } : {}),
+    text: trimmed(given.text).slice(0, MAX_DESCRIPTION_LENGTH),
+    reply: trimmed(given.reply),
+  };
+}
+
 // 400 отвечает модель, 413 шлюз перед ней, когда фото в диалоге накопилось слишком много
 function isRejected(error: unknown): boolean {
   return (
@@ -500,10 +568,14 @@ export class QwenDialogs {
     question: string,
   ): Promise<boolean> {
     const dialog = this.recall(request.chatId);
-    const { message, exchanges } = await QwenDialogs.nextTurn(request, dialog);
+    const { message, start, exchanges } = await QwenDialogs.nextTurn(
+      request,
+      dialog,
+    );
     const { content } = message;
     const decision = this.generate(
       [
+        ...start,
         ...exchanges.flatMap(({ messages }) => messages),
         {
           role: "user",
@@ -556,6 +628,11 @@ export class QwenDialogs {
         links: [],
       });
     }
+    const { seen, update } = QwenDialogs.lookAtMemory(
+      await request.loadMemory?.(),
+      dialog,
+    );
+    const text = update ? `${update}\n\n${turn.text}` : turn.text;
     const message: QwenMessage = {
       role: "user",
       content:
@@ -565,11 +642,38 @@ export class QwenDialogs {
                 type: "image_url" as const,
                 image_url: { url: dataUrl },
               })),
-              { type: "text" as const, text: turn.text },
+              { type: "text" as const, text },
             ]
-          : turn.text,
+          : text,
     };
-    return { ...turn, message, exchanges };
+    const start: QwenMessage[] = seen.start
+      ? [
+          { role: "user", content: seen.start },
+          { role: "assistant", content: "Помню." },
+        ]
+      : [];
+    return { ...turn, message, start, exchanges, seen };
+  }
+
+  // Список заметок стоит в начале разговора и до его конца не меняется. Изменился в базе:
+  // новый список приходит вместе с вопросом, это дешевле, чем перечитать весь разговор
+  private static lookAtMemory(
+    memory?: QwenMemory,
+    dialog?: Dialog,
+  ): { seen: SeenMemory; update?: string } {
+    const seen = dialog?.memory ?? { start: "" };
+    if (!memory) {
+      return { seen };
+    }
+    const { version, start, update } = memory;
+    if (!dialog || dialog.exchanges.length === 0) {
+      return { seen: { start, version } };
+    }
+    return {
+      seen: { start: dialog.needsNotes ? start : seen.start, version },
+      // Начало обрезанного разговора свежее, но в оставшейся половине мог быть прежний список
+      update: version === (seen.version ?? 0) ? undefined : update,
+    };
   }
 
   // Забыть разговор: дальше бот видит только то, что написано после этой просьбы
@@ -599,15 +703,22 @@ export class QwenDialogs {
   ): Promise<QwenAnswer> {
     const {
       message: question,
+      start,
       exchanges,
+      seen,
       photos,
       links = [],
       unsurePhoto,
     } = await QwenDialogs.nextTurn(request, dialog, withoutPhotos);
-    const turns = [...exchanges.flatMap(({ messages }) => messages), question];
+    const turns = [
+      ...start,
+      ...exchanges.flatMap(({ messages }) => messages),
+      question,
+    ];
 
     let response = await this.generate(turns);
-    const wantsTool = response.drawing ?? response.link ?? response.chat;
+    const wantsTool =
+      response.drawing ?? response.link ?? response.chat ?? response.memory;
     if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
       response = await this.generate(turns, { tools: "none" });
@@ -647,7 +758,7 @@ export class QwenDialogs {
         (word) => !byPage || !/^\p{Script=Latin}+$/u.test(word),
       );
     const foreignWords =
-      response.drawing || anyLanguage || dialog?.anyLanguage
+      response.drawing || response.memory || anyLanguage || dialog?.anyLanguage
         ? []
         : foreignIn(response.text);
     let retried = false;
@@ -667,13 +778,14 @@ export class QwenDialogs {
       }
     }
 
-    const { data, text, drawing } = response;
+    const { data, text, drawing, memory } = response;
     const lastPicture = unsurePhoto
       ? undefined
       : photos.at(-1)?.dataUrl ?? dialog?.lastPicture;
     return {
       text,
       drawing,
+      memory,
       lastPicture,
       photos: photos.length,
       finishReason: data.choices?.[0]?.finish_reason,
@@ -686,10 +798,16 @@ export class QwenDialogs {
       promptTps: data.timings?.prompt_per_second ?? 0,
       completionTokens: data.timings?.predicted_n ?? 0,
       generationTps: data.timings?.predicted_per_second ?? 0,
-      remember: (sentText, drawn) =>
+      remember: (sentText, done) =>
         this.remember(
           request,
           dialog?.clearedAt,
+          // Свою правку модель видит и так. Но если список успел поменять кто-то ещё, версия
+          // уйдёт дальше чем на шаг, и в следующий раз он придёт целиком
+          done?.memoryVersion !== undefined &&
+            done.memoryVersion === (seen.version ?? Number.NaN) + 1
+            ? { ...seen, version: done.memoryVersion }
+            : seen,
           [
             ...exchanges,
             {
@@ -706,7 +824,16 @@ export class QwenDialogs {
                         format: drawing.format,
                         caption: drawing.caption,
                       },
-                      drawn?.result ?? "Готово.",
+                      done?.result ?? "Готово.",
+                    )
+                  : []),
+                // Непонятый вызов не показываем: модель повторила бы его
+                ...(memory?.action
+                  ? QwenDialogs.toolMessages(
+                      request.messageId,
+                      this.options.memoryTool,
+                      memory,
+                      done?.result ?? "Готово.",
                     )
                   : []),
                 { role: "assistant", content: sentText },
@@ -715,14 +842,14 @@ export class QwenDialogs {
               // приложит это фото заново
               photoIds: [
                 ...photos.map(({ id }) => id),
-                ...(drawn?.picture ? [`drawn${request.messageId}`] : []),
+                ...(done?.picture ? [`drawn${request.messageId}`] : []),
               ],
               links,
             },
           ],
           dialogTokens,
           anyLanguage,
-          drawn?.picture ?? lastPicture,
+          done?.picture ?? lastPicture,
         ),
     };
   }
@@ -832,8 +959,8 @@ export class QwenDialogs {
       maxTokens,
     }: GenerateOptions,
   ): object {
-    const { drawingTool, linkTool, chatTool } = this.options;
-    const tools = [drawingTool, linkTool, chatTool].filter(Boolean);
+    const { drawingTool, linkTool, chatTool, memoryTool } = this.options;
+    const tools = [drawingTool, linkTool, chatTool, memoryTool].filter(Boolean);
     const mayCall = mode === "use";
     const think = Boolean(this.options.think) && mayCall;
     const answerTokens = isLong ? MAX_LONG_ANSWER_TOKENS : MAX_ANSWER_TOKENS;
@@ -868,10 +995,11 @@ export class QwenDialogs {
     drawing?: QwenDrawing;
     link?: string;
     chat?: QwenChatWish;
+    memory?: QwenMemoryWish;
     calledTool: boolean;
     data: QwenResponse;
   }> {
-    const { drawingTool, linkTool, chatTool } = this.options;
+    const { drawingTool, linkTool, chatTool, memoryTool } = this.options;
     const { tools: mode = "use", isLong = false } = options;
     const mayCall = mode === "use";
     const startedAt = Date.now();
@@ -893,13 +1021,37 @@ export class QwenDialogs {
     // годится то, что модель сказала до него
     const said =
       mode === "none" && callAt >= 0 ? content.slice(0, callAt) : content;
+    const drawing = mayCall ? parseDrawing(calls, drawingTool) : undefined;
+    const link = mayCall ? parseLink(calls, linkTool) : undefined;
+    const chat = mayCall ? parseChatWish(calls, chatTool) : undefined;
+    // Одно дело за раз: заодно с рисунком или чтением память не трогаем
+    const memory =
+      mayCall && !(drawing ?? link ?? chat)
+        ? parseMemory(
+            // Вызов пришёл обычным текстом: выполнить нельзя, но и слова «запомнил» не годятся
+            callAt >= 0 &&
+              memoryTool &&
+              content.includes(memoryTool.function.name)
+              ? [
+                  {
+                    function: { name: memoryTool.function.name, arguments: "" },
+                  },
+                ]
+              : calls,
+            memoryTool,
+          )
+        : undefined;
     return {
       text: said.includes("<tool_call")
         ? ""
         : this.options.trim(said, choice?.finish_reason, isLong),
-      drawing: mayCall ? parseDrawing(calls, drawingTool) : undefined,
-      link: mayCall ? parseLink(calls, linkTool) : undefined,
-      chat: mayCall ? parseChatWish(calls, chatTool) : undefined,
+      drawing,
+      link,
+      chat,
+      memory: memory && {
+        ...memory,
+        reply: this.options.trim(memory.reply),
+      },
       calledTool: calls.length > 0 || callAt >= 0 || isCutCall,
       data,
     };
@@ -908,6 +1060,7 @@ export class QwenDialogs {
   private remember(
     { chatId, messageId }: QwenRequest,
     clearedAt: number | undefined,
+    memory: SeenMemory,
     exchanges: Exchange[],
     tokens: number,
     anyLanguage: boolean,
@@ -935,6 +1088,7 @@ export class QwenDialogs {
       lastMessageId,
       usedAt: this.now(),
       anyLanguage,
+      memory,
       needsNotes: kept.length < exchanges.length,
       clearedAt: current?.clearedAt,
     });

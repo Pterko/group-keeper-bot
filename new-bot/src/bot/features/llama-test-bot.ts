@@ -3,7 +3,7 @@ import axios from "axios";
 import { Bot } from "grammy";
 import type { mock } from "node:test";
 import type { Context } from "#root/bot/context.js";
-import { fakeFind } from "#root/bot/helpers/fake-collection.js";
+import { fakeDocuments, fakeFind } from "#root/bot/helpers/fake-collection.js";
 
 export function photoSizes(id: string) {
   return [
@@ -38,6 +38,7 @@ export function setTestEnvironment(environment: Record<string, string> = {}) {
     CF_AI_TOKEN: "",
     LINK_WORKER_URL: "",
     LINK_WORKER_KEY: "",
+    BOT_MEMORY: "false",
     ...environment,
   });
 }
@@ -58,6 +59,14 @@ export async function createTestBot(
     "#root/models/llmRecords.js"
   );
   const { chatDigestModel } = await import("#root/models/chatDigest.js");
+  const { chatMemoryModel } = await import("#root/models/chatMemory.js");
+  const memory = fakeDocuments();
+  t.mock.method(chatMemoryModel, "findById", memory.findById as any);
+  t.mock.method(
+    chatMemoryModel,
+    "findOneAndUpdate",
+    memory.findOneAndUpdate as any,
+  );
   const digests: any[] = [];
   t.mock.method(chatDigestModel, "find", fakeFind(digests) as any);
   const records: any[] = [];
@@ -160,6 +169,8 @@ export async function createTestBot(
   const logs: string[] = [];
   const sent: any[] = [];
   const actions: string[] = [];
+  // Пока включено, Telegram не принимает сообщения. Число: сколько ещё раз откажет
+  const telegram = { refusals: 0 };
   let nextId = 100;
   const bot = new Bot<Context>("1:test", {
     botInfo: {
@@ -191,6 +202,10 @@ export async function createTestBot(
     }
     if (method !== "sendMessage") {
       return { ok: true, result: true };
+    }
+    if (telegram.refusals > 0) {
+      telegram.refusals -= 1;
+      throw new Error("Telegram is down");
     }
     nextId += 1;
     sent.push({ ...payload, id: nextId });
@@ -241,6 +256,8 @@ export async function createTestBot(
     actions,
     logs,
     stored,
+    memory,
+    telegram,
     digests,
     records,
     texts,
