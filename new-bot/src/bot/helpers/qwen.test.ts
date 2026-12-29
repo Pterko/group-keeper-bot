@@ -122,6 +122,65 @@ test("the bot does not touch its memory when nobody asked it to speak", async (t
   });
 });
 
+test("a promise to remember is checked before it reaches the chat", async (t) => {
+  const memoryTool = {
+    type: "function" as const,
+    function: { name: "chat_memory", description: "", parameters: {} },
+  };
+  const noting = (saved: string) => {
+    const { data } = reply("");
+    const call = {
+      function: {
+        name: "chat_memory",
+        arguments: `{"action":"запомнить","text":"${saved}","reply":"Есть."}`,
+      },
+    };
+    Object.assign(data.choices[0].message, { tool_calls: [call] });
+    return { data };
+  };
+  // Что модель ответит сначала и что после напоминания
+  let answers: unknown[] = [];
+  const { bodies } = mockServer(t, () => answers.shift());
+  const dialogs = new QwenDialogs({ ...options, memoryTool });
+  const ask = (id: number, ...said: unknown[]) => {
+    answers = said;
+    bodies.length = 0;
+    return dialogs.ask(request(id, "гуф, запиши: сбор в девять", id));
+  };
+  // Просили и пообещала: спрашиваем, просят ли, и даём записать
+  const yes = reply("Да.");
+  const saved = await ask(2, reply("Записал, буду."), yes, noting("в девять"));
+  assert.equal(saved.memory?.text, "в девять");
+  assert.match(
+    String(bodies[2].messages.at(-1)?.content),
+    /Вызови chat_memory/,
+  );
+  saved.remember("Есть.", { result: "Записано." });
+
+  // Лишние вопросы и неверное «записал» в разговоре не остаются
+  await ask(2, reply("Ага."));
+  const seen = JSON.stringify(bodies[0].messages);
+  assert.doesNotMatch(seen, /Записал, буду|да или нет|Вызови/);
+
+  // Не просили: первый ответ остаётся
+  const plain = await ask(3, reply("Забыл, и ладно."), reply("нет"));
+  assert.equal(plain.memory, undefined);
+  assert.equal(plain.text, "Забыл, и ладно.");
+
+  // Просили, но записать так и не вышло: «записал» в чат не уходит
+  const unsaved = await ask(4, reply("Записал."), yes, reply("Записал."));
+  assert.equal(unsaved.memory?.action, "");
+  const broken = await ask(5, reply("Записал."), yes, failure(500));
+  assert.equal(broken.memory?.action, "");
+
+  // Обычный разговор лишних запросов не стоит, а своей воли у бота нет
+  await ask(6, reply("Перезаписал кассету, а ты?"), reply("лишнее"));
+  assert.equal(answers.length, 1);
+  answers = [reply("Записал."), reply("лишнее")];
+  await dialogs.ask({ ...request(7, "ну", 7), mayUseTools: false });
+  assert.equal(answers.length, 1);
+});
+
 test("the dialog only grows at the end, so the model can reuse its cache", async (t) => {
   const { bodies, post } = mockServer(t, () => reply("Привет."));
   const dialogs = new QwenDialogs(options);

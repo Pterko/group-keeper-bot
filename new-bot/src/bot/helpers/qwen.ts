@@ -93,6 +93,17 @@ type QwenResponse = {
   };
 };
 
+// Один ответ модели, уже разобранный
+type QwenGenerated = {
+  text: string;
+  drawing?: QwenDrawing;
+  link?: string;
+  chat?: QwenChatWish;
+  memory?: QwenMemoryWish;
+  calledTool: boolean;
+  data: QwenResponse;
+};
+
 export type QwenOptions = QwenServer & {
   // Начало разговора: характер бота и примеры. Не меняется, поэтому модель держит его в кеше.
   opening: QwenMessage[];
@@ -284,6 +295,31 @@ export function wantsOtherLanguage(question: string): boolean {
 function rewriteInRussian(foreignWords: string[]): string {
   const words = foreignWords.slice(0, 10).join(", ");
   return `Напиши свой последний ответ ещё раз, но целиком по-русски, без слов: ${words}. Смысл и тон те же. Пришли только сам ответ.`;
+}
+
+// «Записал» без вызова инструмента: на деле ничего не изменилось. Это слова самой модели, и
+// по ним только переспрашиваем её, о чём просили
+const CLAIMS_TO_REMEMBER =
+  /(?:^|[^а-яё])(?:записал|записано|запомнил|запишу|запомню|зафиксировал|забыл|убрал|удалил|вычеркнул|ст[её]р|исправил|поправил|обновил)(?![а-яё])/i;
+
+const MEMORY_WANTED_QUESTION = `Не отвечай автору последнего <target_message>, а реши, просит ли он тебя прямо сейчас запомнить, исправить или забыть что-то конкретное.
+да: он даёт тебе такое поручение.
+нет: он спрашивает, что ты помнишь или записал, шутит, говорит оборотом вроде «да забудь, проехали», просит о другом или просто разговаривает.
+Напиши одно слово: да или нет.`;
+
+// Дописывает вопрос в конец последней реплики: всё до него модель возьмёт из кеша
+function withQuestion(turns: QwenMessage[], question: string): QwenMessage[] {
+  const { content = "", ...last } = turns.at(-1) ?? { role: "user" as const };
+  return [
+    ...turns.slice(0, -1),
+    {
+      ...last,
+      content:
+        typeof content === "string"
+          ? `${content}\n\n${question}`
+          : [...content, { type: "text", text: question }],
+    },
+  ];
 }
 
 function textOf({ content }: QwenMessage): string {
@@ -587,7 +623,10 @@ export class QwenDialogs {
 
   // Точно ли автор просит то, что модель собралась сделать. Всё, кроме одного слова «да», значит нет
   async isConfirmed(request: QwenRequest, question: string): Promise<boolean> {
-    const turns = await this.turnsWithQuestion(request, question);
+    return this.saysYes(await this.turnsWithQuestion(request, question));
+  }
+
+  private async saysYes(turns: QwenMessage[]): Promise<boolean> {
     let decision = await this.decide(turns);
     if (decision.calledTool) {
       // Снова позвала инструмент вместо ответа: без них он дольше, зато будет словом
@@ -612,18 +651,10 @@ export class QwenDialogs {
       request,
       this.recall(request.chatId),
     );
-    const { content } = message;
-    return [
-      ...start,
-      ...exchanges.flatMap(({ messages }) => messages),
-      {
-        role: "user",
-        content:
-          typeof content === "string"
-            ? `${content}\n\n${question}`
-            : [...content, { type: "text", text: question }],
-      },
-    ];
+    return withQuestion(
+      [...start, ...exchanges.flatMap(({ messages }) => messages), message],
+      question,
+    );
   }
 
   private static async nextTurn(
@@ -744,6 +775,8 @@ export class QwenDialogs {
     if (wantsTool ? !request.mayUseTools : !response.text) {
       // Позвала инструмент не к месту или с негодными аргументами: просим просто ответить
       response = await this.generate(turns, { tools: "none" });
+    } else if (!wantsTool && request.mayUseTools) {
+      response = await this.saveIfPromised(turns, response);
     }
 
     let asked = turns;
@@ -874,6 +907,33 @@ export class QwenDialogs {
           done?.picture ?? lastPicture,
         ),
     };
+  }
+
+  // Говорит, что записала, а сама не записала. Просили: даём ещё одну попытку, а не выйдет,
+  // пустая просьба заставит программу честно сказать, что она не поняла
+  private async saveIfPromised(
+    turns: QwenMessage[],
+    first: QwenGenerated,
+  ): Promise<QwenGenerated> {
+    const { memoryTool } = this.options;
+    if (!memoryTool || !CLAIMS_TO_REMEMBER.test(first.text)) {
+      return first;
+    }
+    const isWanted = await this.saysYes(
+      withQuestion(turns, MEMORY_WANTED_QUESTION),
+    ).catch(() => false);
+    if (!isWanted) {
+      return first;
+    }
+    const second = await this.generate(
+      withQuestion(
+        turns,
+        `Автор просит запомнить, исправить или забыть. Вызови ${memoryTool.function.name}.`,
+      ),
+    ).catch(() => {});
+    return second?.memory
+      ? second
+      : { ...first, memory: { action: "", text: "", reply: "" } };
   }
 
   private async read(
@@ -1012,15 +1072,7 @@ export class QwenDialogs {
   private async generate(
     turns: QwenMessage[],
     options: GenerateOptions = {},
-  ): Promise<{
-    text: string;
-    drawing?: QwenDrawing;
-    link?: string;
-    chat?: QwenChatWish;
-    memory?: QwenMemoryWish;
-    calledTool: boolean;
-    data: QwenResponse;
-  }> {
+  ): Promise<QwenGenerated> {
     const { drawingTool, linkTool, chatTool, memoryTool } = this.options;
     const { tools: mode = "use", isLong = false } = options;
     const mayCall = mode === "use";
